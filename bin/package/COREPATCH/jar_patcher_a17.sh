@@ -974,7 +974,10 @@ patch_services() {
   fi
 
   # Apply feature-specific patches based on flags
-  #apply_services_signature_patches "$decompile_dir"
+  if [ "$FEATURE_DISABLE_SIGNATURE_VERIFICATION" -eq 1 ]; then
+    apply_services_signature_patches "$decompile_dir"
+  fi
+
   #apply_services_disable_secure_flag "$decompile_dir"
 
   # Native Circle to Search: VoiceInteraction & ContextualSearch in services.jar
