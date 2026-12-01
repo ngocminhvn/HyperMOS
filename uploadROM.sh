@@ -149,7 +149,13 @@ cp -rf "$work_dir/bin/script2flash/cust.img" "$work_dir/out/${os_type}_${device_
 # Legacy *.install is only a metadata file; FLASH.bat does not use it.
 # Do not include HAOTIAN.install (or other device .install files) in the ROM ZIP.
 find "$work_dir/out/${os_type}_${device_code}_${base_rom_code}" -maxdepth 1 -type f -name '*.install' -delete
-cp -f "$work_dir/bin/script2flash/FLASH.bat" "$work_dir/out/${os_type}_${device_code}_${base_rom_code}/FLASH.bat"
+# Always regenerate both launchers from current build metadata before staging.
+bash "$work_dir/bin/ddevice/genInstall.sh" || exit 1
+package_dir="$work_dir/out/${os_type}_${device_code}_${base_rom_code}"
+cp -f "$work_dir/bin/script2flash/FLASH.bat" "$package_dir/FLASH.bat" || exit 1
+install -m 755 "$work_dir/bin/script2flash/FLASH.sh" "$package_dir/FLASH.sh" || exit 1
+bash -n "$package_dir/FLASH.sh" || exit 1
+test -s "$package_dir/FLASH.bat" && test -s "$package_dir/FLASH.sh" || exit 1
 
 # Bundle Windows fastboot runtime so the extracted ROM can be flashed immediately.
 if [ -d "$work_dir/bin/script2flash/META-INF" ]; then
@@ -169,8 +175,8 @@ pushd "out/${os_type}_${device_code}_${base_rom_code}/" || exit 1
 archive="${os_type}_${device_code}_${base_rom_code}.zip"
 rm -f "$archive"
 echo "[REPACK] - Creating ROM ZIP with 7zz (Deflate, mx=1, multithreaded)"
-7zz a -tzip -mx=1 -mmt=on "$archive" ./*
-mv "$archive" ../
+7zz a -tzip -mx=1 -mmt=on "$archive" ./* || exit 1
+mv "$archive" ../ || exit 1
 popd || exit 1
 
 # Build output filename:
