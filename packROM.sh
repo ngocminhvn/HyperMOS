@@ -86,10 +86,18 @@ pack_partition() {
 
     thisSize=$((thisSize + addSize))
 
-    python3 "$work_dir/bin/fix_selinux.py"         "$part_dir"         "$config_dir/${pname}_fs_config"         "$config_dir/${pname}_file_contexts" >/dev/null 2>&1 || {
-            error "SELinux config generation failed for [${pname}]"
+    local config_files=("$part_dir" "$config_dir/${pname}_fs_config" "$config_dir/${pname}_file_contexts")
+    if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+        "$HYPERMOS_CORE_BIN" selinux "${config_files[@]}" || {
+            error "HyperMOS Core SELinux config generation failed for [$pname]"
             return 1
         }
+    else
+        python3 "$work_dir/bin/fix_selinux.py" "${config_files[@]}" >/dev/null 2>&1 || {
+            error "SELinux config generation failed for [$pname]"
+            return 1
+        }
+    fi
 
     if [[ "$PACK_TYPE" == "EXT" ]]; then
         make_ext4fs -J -T "$(date +%s)"             -S "$config_dir/${pname}_file_contexts"             -l "$thisSize"             -C "$config_dir/${pname}_fs_config"             -L "$pname"             -a "$pname"             "$work_dir/build/baserom/images/${pname}.img"             "$part_dir" >/dev/null 2>&1 || {
@@ -107,6 +115,12 @@ pack_partition() {
     fi
 
     if [ -s "$work_dir/build/baserom/images/${pname}.img" ]; then
+        if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+            local fs_check=erofs
+            [[ "$PACK_TYPE" != EXT ]] || fs_check=ext4
+            "$HYPERMOS_CORE_BIN" validate image --filesystem "$fs_check" \
+                "$work_dir/build/baserom/images/${pname}.img" || return 1
+        fi
         repack "Packing [${pname}.img] success"
         return 0
     fi
@@ -198,9 +212,21 @@ if [[ "$lpargs" != *"--partition "* ]]; then
     repack "Error: No partitions to pack into super.img (Partition table must have at least one entry)."
     exit 1
 fi
-lpmake $lpargs
+lpmake $lpargs || exit 1
 
 if [ -f "$work_dir/build/baserom/images/super.img" ]; then
+    if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+        expected_parts=()
+        for pname in ${super_list}; do
+            [[ -f "build/baserom/images/${pname}.img" ]] || continue
+            if [[ "$is_ab_device" == true ]]; then
+                pname="${pname}_a"
+            fi
+            expected_parts+=(-p "$pname")
+        done
+        "$HYPERMOS_CORE_BIN" validate super --max-bytes "$superSize" "${expected_parts[@]}" \
+            "$work_dir/build/baserom/images/super.img" || exit 1
+    fi
     repack "Successfully packed super.img."
 else
     repack "Unable to pack super.img."

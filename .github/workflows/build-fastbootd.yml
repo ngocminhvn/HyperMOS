@@ -49,6 +49,15 @@ on:
         type: number
         default: 4
 
+      hypermos_core:
+        description: 'Use the Rust HyperMOS Core host tools'
+        type: boolean
+        default: false
+      validate_only:
+        description: 'Build and validate without uploading or sending build notifications'
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -96,7 +105,41 @@ jobs:
         with:
           lfs: true
 
+      - name: Select stable Rust
+        id: rust
+        if: ${{ inputs.hypermos_core }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          echo "rev=$(rustc +stable -V | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache HyperMOS Core Cargo data
+        if: ${{ inputs.hypermos_core }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ${{ runner.temp }}/hypermos-core-target
+          key: hypermos-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rev }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'core/**') }}
+          restore-keys: |
+            hypermos-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rev }}-
+
+      - name: Build HyperMOS Core
+        if: ${{ inputs.hypermos_core }}
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/hypermos-core-target
+        run: |
+          set -euo pipefail
+          /usr/bin/time -f 'Compile HyperMOS Core: %e s, peak RSS %M KiB' cargo +stable build --locked --release
+          bin="$CARGO_TARGET_DIR/release/hypermos-core"
+          echo "Binary size: $(stat -c%s "$bin") bytes"
+          echo "HYPERMOS_CORE_BIN=$bin" >> "$GITHUB_ENV"
+
       - name: Validate Pixeldrain upload credentials
+        if: ${{ !inputs.validate_only }}
         shell: bash
         env:
           PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
@@ -168,7 +211,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "[PHASE] Build ROM tree" | tee -a build_action.log
-          sudo -E bash build.sh "$INPUT_URL" "$GITHUB_REPOSITORY" xiaomi "$BUILDER_ID" \
+          /usr/bin/time -f 'Build ROM tree: %e s, peak RSS %M KiB, FS input/output %I/%O' sudo -E bash build.sh "$INPUT_URL" "$GITHUB_REPOSITORY" xiaomi "$BUILDER_ID" \
             2>&1 | tee -a build_action.log
 
       - name: Repack selected dynamic partition images
@@ -178,7 +221,8 @@ jobs:
           set -euo pipefail
           echo "[PHASE] Pack FastbootD partition images" | tee -a build_action.log
           sudo -E bash bin/package/TNM/patch.sh --check-lock 2>&1 | tee -a build_action.log
-          sudo -E bash packROM.sh 2>&1 | tee -a build_action.log
+          /usr/bin/time -f 'Pack FastbootD: %e s, peak RSS %M KiB, FS input/output %I/%O' \
+            sudo -E bash packROM.sh 2>&1 | tee -a build_action.log
           # packROM.sh runs as root; the following Python uploader runs as the runner.
           # Transfer ownership of staged FastbootD outputs so it can write its
           # verified Pixeldrain JSON, link list and SHA-256 metadata beside the IMG files.
@@ -187,10 +231,14 @@ jobs:
           test -s out/fastbootd/manifest.json
           echo "[FASTBOOTD] Images ready for Pixeldrain: ${FASTBOOTD_PARTITIONS}"
           echo "[FASTBOOTD] Run number: ${GITHUB_RUN_NUMBER}"
+          if [[ "${{ inputs.validate_only }}" == true ]]; then
+            (cd out/fastbootd && sha256sum -c SHA256SUMS.txt)
+          fi
 
       # One Pixeldrain PUT per IMG. Files upload concurrently, not in a giant
       # GitHub artifact ZIP. Verify server-side SHA256 and publish checksums.
       - name: Upload partition IMG files to Pixeldrain in parallel
+        if: ${{ !inputs.validate_only }}
         shell: bash
         env:
           PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}

@@ -36,6 +36,7 @@ if [[ -d "$mi_type" ]]; then
     [[ ! -e "$mi_type" ]] || { error "DEBLOAT: MiType was not removed"; exit 1; }
 fi
 
+directory_patterns=()
 for debloat_app in "${debloat_apps[@]}"; do
     if [[ "$EU_DEBLOAT" == "1" ]]; then
         # Only Xiaomi.eu: keep its original GMS apps and updater, otherwise
@@ -51,21 +52,30 @@ for debloat_app in "${debloat_apps[@]}"; do
                 ;;
         esac
     fi
-    # Find the app directory in both system and product directories
-    app_dirs=$(find build/baserom/images/system/ -type d -name "*$debloat_app*" 2>/dev/null)
-    app_dirs2=$(find build/baserom/images/product/ -type d -name "*$debloat_app*" 2>/dev/null)
-    app_dirs3=$(find build/baserom/images/mi_ext -type d -name "*$debloat_app*" 2>/dev/null)
-    # Combine the directories into one list
-    all_app_dirs=($app_dirs $app_dirs2 $app_dirs3)
-
-    for app_dir in "${all_app_dirs[@]}"; do
-        # Check if the directory exists before removing
-        if [[ -d "$app_dir" ]]; then
-            info "Removing directory: $app_dir"
-            rm -rf "$app_dir"
-        fi
-    done
+    directory_patterns+=("$debloat_app")
 done
+if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+    "$HYPERMOS_CORE_BIN" debloat-directories \
+        --root build/baserom/images/system --root build/baserom/images/product \
+        --root build/baserom/images/mi_ext -- "${directory_patterns[@]}" || exit 1
+else
+    for debloat_app in "${directory_patterns[@]}"; do
+        # Find directories in the same three partition trees as HyperMOS Core.
+        app_dirs=$(find build/baserom/images/system/ -type d -name "*$debloat_app*" 2>/dev/null)
+        app_dirs2=$(find build/baserom/images/product/ -type d -name "*$debloat_app*" 2>/dev/null)
+        app_dirs3=$(find build/baserom/images/mi_ext -type d -name "*$debloat_app*" 2>/dev/null)
+        # Combine the directories into one list
+        all_app_dirs=($app_dirs $app_dirs2 $app_dirs3)
+
+        for app_dir in "${all_app_dirs[@]}"; do
+            # Check if the directory exists before removing
+            if [[ -d "$app_dir" ]]; then
+                info "Removing directory: $app_dir"
+                rm -rf "$app_dir"
+            fi
+        done
+    done
+fi
 # Entries in APPLIST.txt may be either directory names (handled above)
 # or Android package names. For package names, read APK manifests and delete
 # matching app containers regardless of how the ROM names those directories.

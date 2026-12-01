@@ -74,26 +74,34 @@ if (( ${#matches[@]} != 1 )); then
     exit 1
 fi
 smali_file="${matches[0]}"
-old_count="$(grep -Fc "$search" "$smali_file" || true)"
-new_count_before="$(grep -Fc "$replacement" "$smali_file" || true)"
+# Both paths verify the matching instruction count before repacking the DEX.
+if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+    expected=()
+    [[ "$rom_source" != "xiaomi_eu" ]] || expected=(--expected 3)
+    "$HYPERMOS_CORE_BIN" smali-replace "$smali_file" \
+        --from "$search" --to "$replacement" "${expected[@]}" || exit 1
+else
+    old_count="$(grep -Fc "$search" "$smali_file" || true)"
+    new_count_before="$(grep -Fc "$replacement" "$smali_file" || true)"
 
-# The EU OS3 reference contains precisely three IS_GLOBAL_BUILD reads.
-# An unexpected class layout must fail before writing any ROM files.
-if [[ "$rom_source" == "xiaomi_eu" && "$old_count" -ne 3 ]]; then
-    error "EU FixDelayPowerMenu: expected 3 IS_GLOBAL_BUILD reads, got $old_count; source preserved"
-    exit 1
-fi
-if (( old_count < 1 )); then
-    error "FixDelayPowerMenu: no matching instruction; source preserved"
-    exit 1
-fi
+    # The EU OS3 reference contains precisely three IS_GLOBAL_BUILD reads.
+    # An unexpected class layout must fail before writing any ROM files.
+    if [[ "$rom_source" == "xiaomi_eu" && "$old_count" -ne 3 ]]; then
+        error "EU FixDelayPowerMenu: expected 3 IS_GLOBAL_BUILD reads, got $old_count; source preserved"
+        exit 1
+    fi
+    if (( old_count < 1 )); then
+        error "FixDelayPowerMenu: no matching instruction; source preserved"
+        exit 1
+    fi
 
-sed -i "s|$search|$replacement|g" "$smali_file"
-new_count_after="$(grep -Fc "$replacement" "$smali_file" || true)"
-if grep -Fq "$search" "$smali_file" ||
-   (( new_count_after - new_count_before != old_count )); then
-    error "FixDelayPowerMenu: edited-smali verification failed"
-    exit 1
+    sed -i "s|$search|$replacement|g" "$smali_file"
+    new_count_after="$(grep -Fc "$replacement" "$smali_file" || true)"
+    if grep -Fq "$search" "$smali_file" ||
+       (( new_count_after - new_count_before != old_count )); then
+        error "FixDelayPowerMenu: edited-smali verification failed"
+        exit 1
+    fi
 fi
 
 relative="${smali_file#"$patch_tmp/disasm/"}"
@@ -104,6 +112,9 @@ java -jar "$sma" a --api "$smaliLevel" "$patch_tmp/disasm/$dex_name" \
     exit 1
 }
 [[ -s "$patch_tmp/$dex_name" ]] || { error "FixDelayPowerMenu: rebuilt DEX missing"; exit 1; }
+if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+    "$HYPERMOS_CORE_BIN" validate dex "$patch_tmp/$dex_name" || exit 1
+fi
 
 # Verify rebuilt DEX independently, not just the intermediate smali text.
 java -jar "$bak" d --api "$smaliLevel" "$patch_tmp/$dex_name" \

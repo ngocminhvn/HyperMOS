@@ -45,6 +45,34 @@ non-China ROM bases have not been validated for this pipeline.
 
 Always keep a working backup and make sure you know how to restore the original firmware before flashing a modified ROM.
 
+## HyperMOS Core
+
+HyperMOS Core is a Linux host CLI. Build it with `cargo +stable build --release --locked`.
+To use it locally, set `HYPERMOS_CORE_BIN` to the absolute path of
+`target/release/hypermos-core` before running the existing build commands.
+In GitHub Actions, enable `hypermos_core` on either ROM workflow.
+Leave it disabled to use the existing Python and shell paths.
+
+Core reads raw and numbered Android sparse super images, verifies liblp
+geometry and metadata hashes, and extracts selected logical partitions
+without a temporary raw super image. It also generates SELinux build
+metadata, converts full block OTA transfer lists, consolidates the directory
+pass for debloat, and verifies the counted edit in FixDelayPowerMenu.
+The current EXT4/EROFS extractors, APK package matching, Smali compilers,
+other patches and FastbootD exporter still use the established tools.
+
+Enable `benchmark_core` in **HyperMOS ROM Build** for the same-runner
+comparisons and cold/warm Cargo timings. Enable `validate_only` in either
+workflow to build and check outputs on the runner with uploads and build
+notifications disabled.
+
+Use `hypermos-core validate --help` for standalone image, super, APK/JAR, DEX
+and tree checks. Errors produce a nonzero exit code. Unresolved relative
+symlinks and use of a backup liblp copy are reported as warnings. These
+are static checks. Device boot and runtime require testing on hardware.
+A super image spanning multiple physical devices and incremental block OTA
+commands require tooling beyond this CLI.
+
 ## Disclaimer
 
 This project is provided for development, testing, and educational purposes. You are responsible for any changes made to your device and for verifying compatibility before flashing.

@@ -22,7 +22,7 @@ rm -rf $work_dir/out
 rm -rf $work_dir/build
 
 phase "1/4 Download and inspect base ROM"
-if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" ]]; then
+if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" && "${HYPERMOS_VALIDATE_ONLY:-0}" != "1" ]]; then
     python3 $work_dir/notify.py download "$repo_name" "$baserom" "$prefix_id" "$builder_id"
 fi
 source "$work_dir/bin/ddevice/getROM.sh" "$baserom" || exit 1
@@ -30,7 +30,7 @@ rom_source="$(tr -d '\r\n' < "$work_dir/bin/ddevice/rom_source.txt")"
 info "Detected ROM source: $rom_source"
 
 phase "2/4 Extract base ROM"
-if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" ]]; then
+if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" && "${HYPERMOS_VALIDATE_ONLY:-0}" != "1" ]]; then
     python3 $work_dir/notify.py unpack "$repo_name" "$baserom" "$prefix_id" "$builder_id"
 fi
 if unzip -l ${baserom} | grep -q "payload.bin"; then
@@ -132,14 +132,62 @@ elif [[ "${is_base_rom_eu:-false}" == "true" ]]; then
         info "EU: released downloaded source ZIP after successful image extraction"
     fi
 
-    unpack "Converting ${#super_chunks[@]} sparse super.img chunks with system simg2img"
     raw_super="build/baserom/super.img"
-    if ! "$simg2img_bin" "${super_chunks[@]}" "$raw_super" || [[ ! -s "$raw_super" ]]; then
-        error "EU: failed to convert sparse super.img (no partial input will be removed)"
-        exit 1
+    eu_active=()
+    if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+        eu_core_stage="$(mktemp -d "$work_dir/build/baserom/core-super.XXXXXXXX")" || exit 1
+        eu_parts="$eu_core_stage/partitions.txt"
+        eu_select=()
+        if "$HYPERMOS_CORE_BIN" super list "${super_chunks[@]}" > "$eu_parts"; then
+            mapfile -t eu_names < "$eu_parts"
+            declare -A eu_destinations=()
+            for name in "${eu_names[@]}"; do
+                [[ "$name" != *_b ]] || continue
+                destination="${name%_a}"
+                if [[ -z "$destination" || -n "${eu_destinations[$destination]:-}" ||
+                      -e "build/baserom/images/$destination.img" ||
+                      -L "build/baserom/images/$destination.img" ]]; then
+                    error "EU: duplicate or invalid logical partition $destination"
+                    exit 1
+                fi
+                eu_destinations["$destination"]=1
+                eu_active+=("$name")
+                eu_select+=(-p "$name")
+            done
+        fi
+        if (( ${#eu_active[@]} > 0 )) &&
+           "$HYPERMOS_CORE_BIN" super extract --out "$eu_core_stage" "${eu_select[@]}" "${super_chunks[@]}"; then
+            for name in "${eu_active[@]}"; do
+                if [[ ! -s "$eu_core_stage/$name.img" ]]; then
+                    eu_active=()
+                    break
+                fi
+            done
+        else
+            eu_active=()
+        fi
+        if (( ${#eu_active[@]} > 0 )); then
+            super_list=""
+            for name in "${eu_active[@]}"; do
+                destination="${name%_a}"
+                mv -- "$eu_core_stage/$name.img" "build/baserom/images/$destination.img" || exit 1
+                super_list="$super_list $destination"
+            done
+            info "EU: extracted logical partitions directly from sparse super with HyperMOS Core"
+        else
+            info "EU: HyperMOS Core could not extract super; using the legacy reader"
+        fi
+        rm -rf -- "$eu_core_stage"
+    fi
+    if (( ${#eu_active[@]} == 0 )); then
+        unpack "Converting ${#super_chunks[@]} sparse super.img chunks with system simg2img"
+        if ! "$simg2img_bin" "${super_chunks[@]}" "$raw_super" || [[ ! -s "$raw_super" ]]; then
+            error "EU: failed to convert sparse super.img (no partial input will be removed)"
+            exit 1
+        fi
+        unpack "[super.img] extracted."
     fi
     rm -f -- "${super_chunks[@]}"
-    unpack "[super.img] extracted."
 
     # Some fastboot packages also split cust.img; convert with the same
     # verified system tool and never delete chunks before success.
@@ -175,11 +223,17 @@ elif [[ ${baserom_type} == 'br' ]];then
     super_list=$(cat build/baserom/dynamic_partitions_op_list | grep "add " | awk '{ print $2 }')
     unpack "Unpacking new.dat.br"
         for brotlipart in ${super_list}; do 
-            brotli -d build/baserom/$brotlipart.new.dat.br >/dev/null 2>&1
-            python3 $work_dir/bin/Linux/x86_64/sdat2img.py build/baserom/$brotlipart.transfer.list build/baserom/$brotlipart.new.dat build/baserom/images/$brotlipart.img >/dev/null 2>&1
+            brotli -d "build/baserom/$brotlipart.new.dat.br" >/dev/null 2>&1 || exit 1
+            sdat_inputs=("build/baserom/$brotlipart.transfer.list"
+                         "build/baserom/$brotlipart.new.dat"
+                         "build/baserom/images/$brotlipart.img")
+            if [[ -z "${HYPERMOS_CORE_BIN:-}" ]] ||
+               ! "$HYPERMOS_CORE_BIN" sdat "${sdat_inputs[@]}"; then
+                python3 "$work_dir/bin/Linux/x86_64/sdat2img.py" "${sdat_inputs[@]}" >/dev/null || exit 1
+            fi
             rm -rf build/baserom/$brotlipart.new.dat* build/baserom/$brotlipart.transfer.list build/baserom/$brotlipart.patch.*
         done
-elif [[ ${is_base_rom_eu} == true ]];then
+elif [[ ${is_base_rom_eu:-false} == true && ${#eu_active[@]} == 0 ]];then
     unpack "Unpacking BASEROM [super.img]"
     # lpunpack --info may output no JSON/table even for valid EU super metadata.
     # Read the actual liblp partition names, as verified in the EU audit action.
@@ -233,8 +287,10 @@ rm -rf build/baserom/payload.bin
 rm -rf build/baserom/images/super.img
 if [[ "${is_base_rom_eu:-false}" == "true" ]]; then
     # Original super is no longer needed once its partitions are fully extracted.
-    rm -f -- "$work_dir/build/baserom/super.img"
-    info "EU: released raw source super.img after partition extraction"
+    if [[ -f "$work_dir/build/baserom/super.img" ]]; then
+        rm -f -- "$work_dir/build/baserom/super.img"
+        info "EU: released raw source super.img after partition extraction"
+    fi
 fi
 
 
@@ -253,7 +309,7 @@ case "$android_version" in
 esac
 
 # Gửi thông báo đang Build với đầy đủ Codename và Version
-if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" ]]; then
+if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" && "${HYPERMOS_VALIDATE_ONLY:-0}" != "1" ]]; then
     python3 $work_dir/notify.py build "$repo_name" "$baserom" "$prefix_id" "$builder_id"
 fi
 
