@@ -29,6 +29,18 @@ patch() { _log_line "PATCH" "$*"; }
 
 
 
+# Read the package identity shared by build-time APK consumers.
+apk_package_name() {
+    local apk="$1" name
+    if [[ -n "${HYPERMOS_CORE_BIN:-}" ]] &&
+       name="$("$HYPERMOS_CORE_BIN" apk-manifest "$apk" 2>/dev/null)"; then
+        printf '%s\n' "$name"
+        return
+    fi
+    aapt dump badging "$apk" 2>/dev/null |
+        sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1
+}
+
 # Check for required dependencies
 exists() {
     command -v "$1" > /dev/null 2>&1

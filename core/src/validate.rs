@@ -100,7 +100,7 @@ pub fn image(
     Ok(())
 }
 
-fn dex_header(header: &[u8; 112], available: u64) -> Result<u64> {
+pub(crate) fn dex_header(header: &[u8; 112], available: u64) -> Result<u64> {
     ensure!(
         &header[..4] == b"dex\n" && header[4..7].iter().all(u8::is_ascii_digit) && header[7] == 0,
         "invalid DEX magic"

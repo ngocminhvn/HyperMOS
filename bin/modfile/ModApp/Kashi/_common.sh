@@ -126,10 +126,7 @@ modscenter_unpack_latest() {
 }
 
 modscenter_apk_package() {
-    local apk="$1"
-    aapt dump badging "$apk" 2>/dev/null \
-        | sed -n "s/^package: name='\([^']*\)'.*/\1/p" \
-        | head -n 1
+    apk_package_name "$1"
 }
 
 modscenter_os4_variant() {

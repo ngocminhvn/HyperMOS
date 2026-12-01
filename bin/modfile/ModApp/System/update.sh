@@ -23,14 +23,6 @@ rm -rf "$staging_base"
 mkdir -p "$staging_base"
 trap 'rm -rf "$staging_base"' EXIT
 
-# Helper: Extract package name from an APK via aapt
-apk_package_name() {
-    local apk="$1"
-    aapt dump badging "$apk" 2>/dev/null \
-        | sed -n "s/^package: name='\([^']*\)'.*/\1/p" \
-        | head -n 1
-}
-
 # Helper: Extract bundled native libs into app folder matching target ABI
 extract_native_libs() {
     local apk="$1"

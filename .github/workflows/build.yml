@@ -53,6 +53,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     env:
+      HYPERMOS_PROFILE_STAGES: ${{ inputs.validate_only && '1' || '0' }}
       HYPERMOS_VALIDATE_ONLY: ${{ inputs.validate_only && '1' || '0' }}
       TELEGRAM_BOT_TOKEN: ${{ !inputs.validate_only && secrets.TELEGRAM_BOT_TOKEN || '' }}
       TELEGRAM_CHANNEL_ID: ${{ !inputs.validate_only && secrets.TELEGRAM_CHANNEL_ID || '' }}
@@ -98,12 +99,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup update stable --no-self-update
+          if ! rustup run stable rustc -V >/dev/null 2>&1; then
+            rustup toolchain install stable --profile minimal --no-self-update
+          fi
           echo "rev=$(rustc +stable -V | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache HyperMOS Core Cargo data
+      - name: Restore HyperMOS Core Cargo cache
+        id: core_cache
         if: ${{ inputs.hypermos_core || inputs.benchmark_core }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index
@@ -114,6 +118,7 @@ jobs:
             hypermos-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rev }}-
 
       - name: Build HyperMOS Core
+        id: core_build
         if: ${{ inputs.hypermos_core || inputs.benchmark_core }}
         shell: bash
         env:
@@ -128,9 +133,17 @@ jobs:
             fi
             label='Compile with cold build cache'
           fi
-          /usr/bin/time -f "$label: %e s, peak RSS %M KiB" cargo +stable build --locked --release
-          if [[ "$CORE_BENCHMARK" == true ]]; then
-            /usr/bin/time -f 'Compile with warm build cache: %e s, peak RSS %M KiB' cargo +stable build --locked --release
+          if [[ "$CORE_BENCHMARK" != true && "${{ steps.core_cache.outputs.cache-hit }}" == true &&
+                -x "$CARGO_TARGET_DIR/release/hypermos-core" ]]; then
+            echo 'Reusing the cached HyperMOS Core binary.'
+          else
+            /usr/bin/time -f "$label: %e s, peak RSS %M KiB" cargo +stable build --locked --release
+            if [[ "$CORE_BENCHMARK" == true ]]; then
+              /usr/bin/time -f 'Compile with warm build cache: %e s, peak RSS %M KiB' cargo +stable build --locked --release
+            fi
+          fi
+          if [[ "$CARGO_TARGET_DIR" == "$RUNNER_TEMP/hypermos-core-target" ]]; then
+            echo 'cacheable=true' >> "$GITHUB_OUTPUT"
           fi
           bin="$CARGO_TARGET_DIR/release/hypermos-core"
           echo "Binary size: $(stat -c%s "$bin") bytes"
@@ -139,13 +152,23 @@ jobs:
           fi
           echo "HYPERMOS_BENCH_BIN=$bin" >> "$GITHUB_ENV"
 
+      - name: Save HyperMOS Core Cargo cache
+        if: ${{ steps.core_build.outputs.cacheable == 'true' && steps.core_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ${{ runner.temp }}/hypermos-core-target
+          key: ${{ steps.core_cache.outputs.cache-primary-key }}
+
       - name: Compare HyperMOS Core with the legacy tools
         if: ${{ inputs.benchmark_core }}
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y -qq android-sdk-libsparse-utils strace time
+          sudo apt-get -o Acquire::Retries=3 install -y -qq android-sdk-libsparse-utils aapt strace time
           chmod +x bin/Linux/x86_64/lpmake
           bench=$(mktemp -d "$RUNNER_TEMP/core-bench.XXXXXXXX")
           trap 'rm -rf -- "$bench"' EXIT
@@ -264,6 +287,21 @@ jobs:
           diff -r "$bench/old/build" "$bench/new/build"
           test -d "$bench/new/build/baserom/images/product/app/Updater"
           printf '4\n16384\n0\n0\nnew 2,16,16400\nzero 2,16400,16416\n' > "$bench/transfer.list"
+          apk="$repo/bin/modfile/Universal/packageinstaller/MIUIPackageInstaller.apk"
+          native_identity=$(aapt dump badging "$apk" | sed -n "s/^package: name='\([^']*\)' versionCode='\([^']*\)' versionName='\([^']*\)'.*/\1\t\2\t\3/p")
+          test -n "$native_identity"
+          test "$native_identity" = "$("$core" apk-manifest --field identity "$apk")"
+          export apk
+          measure "APK identity aapt loop" bash -ec 'for i in {1..100}; do aapt dump badging "$apk"; done'
+          awk 'BEGIN { for (i=0; i<100; i++) printf "%s%c", ENVIRON["apk"], 0 }' > "$bench/apks.bin"
+          measure "APK package index" bash -ec '"$core" index-apk-packages < "$bench/apks.bin"'
+          "$core" index-apk-packages < "$bench/apks.bin" > "$bench/packages.bin"
+          mapfile -d '' -t manifest_packages < "$bench/packages.bin"
+          test "${#manifest_packages[@]}" -eq 100
+          expected_package=${native_identity%%$'\t'*}
+          for package in "${manifest_packages[@]}"; do
+            test "$package" = "$expected_package"
+          done
           measure "Legacy OTA Python" python3 bin/Linux/x86_64/sdat2img.py "$bench/transfer.list" "$bench/system.img" "$bench/old-ota.img"
           measure "Legacy OTA Rust" "$core" sdat "$bench/transfer.list" "$bench/system.img" "$bench/new-ota.img"
           cmp "$bench/old-ota.img" "$bench/new-ota.img"

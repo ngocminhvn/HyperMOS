@@ -28,16 +28,12 @@ fi
 
 # Restrict discovery to typical stock SecurityCenter APK names, then check
 # Android package identity. Never choose a partition based on a guessed path.
-apk_package() {
-    aapt dump badging "$1" 2>/dev/null |
-        sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1
-}
 mapfile -d '' -t candidates < <(
     find "$images" -type f \( -iname '*SecurityCenter*.apk' -o -iname '*Security*.apk' \) -print0 2>/dev/null
 )
 matches=()
 for apk in "${candidates[@]}"; do
-    [[ "$(apk_package "$apk" || true)" == "com.miui.securitycenter" ]] && matches+=("$apk")
+    [[ "$(apk_package_name "$apk" || true)" == "com.miui.securitycenter" ]] && matches+=("$apk")
 done
 if (( ${#matches[@]} != 1 )); then
     error "SecurityCountdown: expected one stock com.miui.securitycenter APK; found ${#matches[@]}"

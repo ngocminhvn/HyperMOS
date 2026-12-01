@@ -20,6 +20,9 @@ check unzip aria2c 7z 7zz zip java zipalign python3 zstd bc xmlstarlet aapt
 
 rm -rf $work_dir/out
 rm -rf $work_dir/build
+if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+    export HYPERMOS_APK_INDEX="$work_dir/build/apk-packages"
+fi
 
 phase "1/4 Download and inspect base ROM"
 if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" && "${HYPERMOS_VALIDATE_ONLY:-0}" != "1" ]]; then
@@ -29,7 +32,16 @@ source "$work_dir/bin/ddevice/getROM.sh" "$baserom" || exit 1
 rom_source="$(tr -d '\r\n' < "$work_dir/bin/ddevice/rom_source.txt")"
 info "Detected ROM source: $rom_source"
 
+profile_stage() {
+    [[ "${HYPERMOS_PROFILE_STAGES:-0}" == 1 ]] || return 0
+    local now="$EPOCHREALTIME"
+    local start="$2"
+    local elapsed=$(( (10#${now/./} - 10#${start/./}) / 1000 ))
+    printf '[TIME] %s: %d ms\n' "$1" "$elapsed"
+}
+
 phase "2/4 Extract base ROM"
+unpack_started="$EPOCHREALTIME"
 if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" && "${HYPERMOS_VALIDATE_ONLY:-0}" != "1" ]]; then
     python3 $work_dir/notify.py unpack "$repo_name" "$baserom" "$prefix_id" "$builder_id"
 fi
@@ -294,6 +306,7 @@ if [[ "${is_base_rom_eu:-false}" == "true" ]]; then
 fi
 
 
+profile_stage Unpack "$unpack_started"
 phase "3/4 Apply HyperMOS modifications"
 mods "Gathering device information"
 
@@ -313,9 +326,12 @@ if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" && "${HYPERMOS_VALIDATE_ONLY:-0}" !
     python3 $work_dir/notify.py build "$repo_name" "$baserom" "$prefix_id" "$builder_id"
 fi
 
+debloat_started="$EPOCHREALTIME"
 bash $work_dir/bin/ddevice/DEBLOAT/debloat.sh || exit 1
+profile_stage Debloat "$debloat_started"
 info "Done"
 
+patch_started="$EPOCHREALTIME"
 bash "$work_dir/bin/modfile/ModApp/Kashi/insmod.sh" || exit 1
 bash "$work_dir/bin/modfile/ModApp/System/update.sh" || exit 1
 bash "$work_dir/bin/modfile/ModApp/HyperLight/update.sh" || exit 1
@@ -326,6 +342,8 @@ bash $work_dir/bin/package/patchpackage.sh || exit 1
 if [[ "$rom_source" == "xiaomi_eu" ]]; then
     bash "$work_dir/bin/modfile/UpdateFile/EU/verify.sh" || exit 1
 fi
+
+profile_stage "ROM mods and patch" "$patch_started"
 
 # Preserve vendor/ODM thermal and performance policy.
 # EU A16 patches only GMS FCM delivery and retained independent JAR methods.

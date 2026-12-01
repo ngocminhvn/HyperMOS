@@ -46,7 +46,11 @@ fi
 patch_tmp="$(mktemp -d "$work_dir/jar_temp.powermenu.XXXXXX")"
 trap 'rm -rf "$patch_tmp"' EXIT
 mkdir -p "$patch_tmp/original" "$patch_tmp/disasm"
-unzip -q "$target_jar" -d "$patch_tmp/original"
+if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+    unzip -q "$target_jar" 'classes*.dex' -d "$patch_tmp/original"
+else
+    unzip -q "$target_jar" -d "$patch_tmp/original"
+fi
 
 mapfile -d '' -t dex_files < <(
     find "$patch_tmp/original" -maxdepth 1 -type f -name 'classes*.dex' -print0 | sort -zV
@@ -56,6 +60,10 @@ if (( ${#dex_files[@]} == 0 )); then
     exit 1
 fi
 
+if [[ -n "${HYPERMOS_CORE_BIN:-}" ]] &&
+   selected_dex="$("$HYPERMOS_CORE_BIN" dex-find-class --basename "$target_class" "${dex_files[@]}" 2>/dev/null)"; then
+    dex_files=("$selected_dex")
+fi
 for dex in "${dex_files[@]}"; do
     dex_name="$(basename "$dex")"
     java -jar "$bak" d --api "$smaliLevel" "$dex" \
@@ -113,7 +121,7 @@ java -jar "$sma" a --api "$smaliLevel" "$patch_tmp/disasm/$dex_name" \
 }
 [[ -s "$patch_tmp/$dex_name" ]] || { error "FixDelayPowerMenu: rebuilt DEX missing"; exit 1; }
 if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
-    "$HYPERMOS_CORE_BIN" validate dex "$patch_tmp/$dex_name" || exit 1
+    "$HYPERMOS_CORE_BIN" dex-inspect "$patch_tmp/$dex_name" || exit 1
 fi
 
 # Verify rebuilt DEX independently, not just the intermediate smali text.

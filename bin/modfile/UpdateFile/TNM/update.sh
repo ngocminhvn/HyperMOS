@@ -207,13 +207,18 @@ esac
 
 # Do not preinstall TNM 1.3.32: 1.3.33 is the first version the
 # user confirmed opens after an in-place APK update.
-tnm_badging="$(aapt dump badging "$tnm_apk")" || {
-  error "TNM App: aapt could not inspect downloaded APK"
-  exit 1
-}
-tnm_pkg="$(printf '%s\n' "$tnm_badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)"
-tnm_version_name="$(printf '%s\n' "$tnm_badging" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" | head -n1)"
-tnm_version_code="$(printf '%s\n' "$tnm_badging" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" | head -n1)"
+if [[ -n "${HYPERMOS_CORE_BIN:-}" ]] &&
+   tnm_identity="$("$HYPERMOS_CORE_BIN" apk-manifest --field identity "$tnm_apk" 2>/dev/null)"; then
+  IFS=$'\t' read -r tnm_pkg tnm_version_code tnm_version_name <<< "$tnm_identity"
+else
+  tnm_badging="$(aapt dump badging "$tnm_apk")" || {
+    error "TNM App: aapt could not inspect downloaded APK"
+    exit 1
+  }
+  tnm_pkg="$(printf '%s\n' "$tnm_badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)"
+  tnm_version_name="$(printf '%s\n' "$tnm_badging" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" | head -n1)"
+  tnm_version_code="$(printf '%s\n' "$tnm_badging" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" | head -n1)"
+fi
 [[ "$tnm_pkg" == "com.android.trinhngocminh" ]] || {
   error "TNM App: unexpected package '$tnm_pkg'"
   exit 1

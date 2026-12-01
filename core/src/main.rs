@@ -1,4 +1,6 @@
+mod apk;
 mod debloat;
+mod dex;
 mod image;
 mod legacy;
 mod selinux;
@@ -43,6 +45,26 @@ enum Command {
         root: Vec<PathBuf>,
         #[arg(last = true)]
         names: Vec<String>,
+    },
+    /// Read metadata from an APK's binary AndroidManifest.xml
+    ApkManifest {
+        path: PathBuf,
+        #[arg(long, default_value = "package")]
+        field: apk::Field,
+    },
+    /// Read NUL-delimited APK paths from stdin and emit package names in the same order
+    IndexApkPackages {
+        #[arg(long)]
+        workers: Option<usize>,
+    },
+    /// Inspect DEX identifier tables and report index capacity
+    DexInspect { path: PathBuf },
+    /// Find the single DEX declaring a class with this Smali basename
+    DexFindClass {
+        #[arg(long)]
+        basename: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
     },
     /// Apply and verify a counted literal Smali edit
     SmaliReplace {
@@ -152,6 +174,10 @@ fn run() -> Result<()> {
             output,
         } => legacy::convert(&transfer_list, &new_dat, &output),
         Command::DebloatDirectories { root, names } => debloat::directories(&root, &names),
+        Command::ApkManifest { path, field } => apk::manifest(&path, field),
+        Command::IndexApkPackages { workers } => apk::index_packages(workers),
+        Command::DexInspect { path } => dex::inspect(&path),
+        Command::DexFindClass { basename, paths } => dex::find_class(&paths, &basename),
         Command::SmaliReplace {
             path,
             from,

@@ -96,10 +96,28 @@ if (( ${#debloat_packages[@]} > 0 )); then
 
     if (( ${#app_roots[@]} > 0 )); then
         mapfile -d '' -t apk_files < <(find "${app_roots[@]}" -type f -name '*.apk' -print0)
-        for apk in "${apk_files[@]}"; do
+        apk_names=()
+        if [[ -n "${HYPERMOS_CORE_BIN:-}" ]] && (( ${#apk_files[@]} > 0 )); then
+            index_list="$(mktemp "$WORK_DIR/build/apk-names.XXXXXXXX")" || exit 1
+            if printf '%s\0' "${apk_files[@]}" |
+                "$HYPERMOS_CORE_BIN" index-apk-packages > "$index_list"; then
+                mapfile -d '' -t apk_names < "$index_list"
+            fi
+            rm -f -- "$index_list"
+            if (( ${#apk_names[@]} != ${#apk_files[@]} )); then
+                apk_names=()
+                warn "APK index unavailable, using aapt for package matching"
+            fi
+        fi
+        for index in "${!apk_files[@]}"; do
+            apk="${apk_files[$index]}"
             [[ -f "$apk" ]] || continue
-            package_name="$(aapt dump badging "$apk" 2>/dev/null |
-                sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+            package_name="${apk_names[$index]:-}"
+            # Confirm candidates with the established parser before deleting.
+            if [[ -z "$package_name" || -n "${debloat_packages[$package_name]:-}" ]]; then
+                package_name="$(aapt dump badging "$apk" 2>/dev/null |
+                    sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+            fi
             [[ -n "$package_name" && -n "${debloat_packages[$package_name]:-}" ]] || continue
 
             for app_root in "${app_roots[@]}"; do

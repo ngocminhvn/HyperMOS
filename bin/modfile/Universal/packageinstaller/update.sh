@@ -11,8 +11,13 @@ if [[ "$deviceTYPE" == "China" ]]; then
     APK="$INSTALLER_DIR/MIUIPackageInstaller.apk"
     TARGET="$MAINF/product/priv-app/MIUIPackageInstaller"
     [[ -s "$APK" ]] || { echo "[ERROR] Prebuilt InstallerX APK missing: $APK"; exit 1; }
-    BADGING=$(aapt dump badging "$APK") || exit 1
-    [[ "$BADGING" == "package: name='com.miui.packageinstaller'"* ]] || { echo "[ERROR] InstallerX package ID mismatch"; exit 1; }
+    if [[ -n "${HYPERMOS_CORE_BIN:-}" ]] &&
+       NAME="$("$HYPERMOS_CORE_BIN" apk-manifest "$APK" 2>/dev/null)"; then
+        [[ "$NAME" == com.miui.packageinstaller ]] || { echo "[ERROR] InstallerX package ID mismatch"; exit 1; }
+    else
+        BADGING="$(aapt dump badging "$APK")" || exit 1
+        [[ "$BADGING" == "package: name='com.miui.packageinstaller'"* ]] || { echo "[ERROR] InstallerX package ID mismatch"; exit 1; }
+    fi
     SIGN_INFO=$(java -jar "$WDIR/bin/apktool/apksigner.jar" verify --print-certs "$APK") || exit 1
     EXPECTED=$(openssl x509 -in "$WDIR/bin/package/DISABLE_AVB/HMATools/aosp/security/testkey.x509.pem" -outform DER | sha256sum | awk '{print tolower($1)}')
     ACTUAL=$(printf '%s\n' "$SIGN_INFO" | awk '/^(Signer #[0-9]+ certificate SHA-256 digest:|V[0-9]+(\.[0-9]+)? Signer( #[0-9]+)?: certificate SHA-256 digest:)/ {v=$NF; gsub(/:/,"",v); print tolower(v)}' | sort -u)
