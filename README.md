@@ -51,12 +51,10 @@ This project is provided for development, testing, and educational purposes. You
 
 ## License and Attribution
 
-Original HyperMOS code and documentation for which contributors have licensing rights are provided under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for the original project attribution:
+Copyright (c) 2026 [ngocminhvn](https://github.com/ngocminhvn).
 
-- **Project:** HyperMOS
-- **Original author / maintainer:** [ngocminhvn](https://github.com/ngocminhvn)
-- **Upstream source:** https://github.com/ngocminhvn/HyperMOS
+Original HyperMOS code and documentation for which the copyright holders have authority to grant permission are licensed under the [GNU General Public License, version 3](LICENSE) (GPL-3.0-only). The original project is https://github.com/ngocminhvn/HyperMOS.
 
-When distributing HyperMOS source or derivative works, you must follow Apache-2.0 Section 4, including providing the license and retaining relevant copyright and attribution notices. Attribution may be included in a NOTICE file, the distributed source/documentation, or another location permitted by the license; it is **not** required to appear in a downstream README specifically. Please credit HyperMOS and link to the upstream repository when publishing a modified project or ROM.
+Redistribution and modification, including commercial distribution, are permitted under the GPLv3 terms. Preserve applicable copyright and license notices and provide corresponding source when required by the license.
 
-**Third-party rights:** Xiaomi firmware, Xiaomi.eu files, and third-party mods, tools, patches, and other bundled assets are **not automatically relicensed** under Apache-2.0. Their original copyright, license terms, and required notices continue to apply.
+**Third-party rights:** Xiaomi firmware, Xiaomi.eu files, and third-party mods, tools, patches, and other bundled assets are not automatically relicensed under GPLv3. Their original licenses and required notices continue to apply. Previously granted rights remain in effect; see the [historical license text](https://github.com/ngocminhvn/HyperMOS/blob/b0b89eb4cbe156ecfaefa4e586b1d1362f04640c/LICENSE) for earlier grants.
