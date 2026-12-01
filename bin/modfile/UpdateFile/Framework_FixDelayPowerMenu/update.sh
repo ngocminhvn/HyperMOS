@@ -74,6 +74,9 @@ if (( ${#matches[@]} != 1 )); then
     exit 1
 fi
 smali_file="${matches[0]}"
+old_count="$(grep -Fc "$search" "$smali_file" || true)"
+new_count_before="$(grep -Fc "$replacement" "$smali_file" || true)"
+
 # Both paths verify the matching instruction count before repacking the DEX.
 if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
     expected=()
@@ -81,9 +84,6 @@ if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
     "$HYPERMOS_CORE_BIN" smali-replace "$smali_file" \
         --from "$search" --to "$replacement" "${expected[@]}" || exit 1
 else
-    old_count="$(grep -Fc "$search" "$smali_file" || true)"
-    new_count_before="$(grep -Fc "$replacement" "$smali_file" || true)"
-
     # The EU OS3 reference contains precisely three IS_GLOBAL_BUILD reads.
     # An unexpected class layout must fail before writing any ROM files.
     if [[ "$rom_source" == "xiaomi_eu" && "$old_count" -ne 3 ]]; then

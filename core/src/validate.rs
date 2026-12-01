@@ -152,16 +152,15 @@ pub fn dex(path: &Path) -> Result<()> {
 pub fn archive(path: &Path) -> Result<()> {
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)?;
+    archive.validate_header_consistency()?;
     let apk = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"));
     let mut manifest = false;
-    let mut names = HashSet::new();
     let mut buf = vec![0; BUFFER_SIZE];
     for i in 0..archive.len() {
         let mut member = archive.by_index(i)?;
-        let name = member.name().to_owned();
-        ensure!(names.insert(name.clone()), "duplicate archive entry {name}");
+        let name = member.name()?.into_owned();
         manifest |= name == "AndroidManifest.xml" && member.size() > 0;
         let expected = member.crc32();
         let size = member.size();
