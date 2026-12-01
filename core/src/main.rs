@@ -38,6 +38,9 @@ enum Command {
         transfer_list: PathBuf,
         new_dat: PathBuf,
         output: PathBuf,
+        /// Decode a Brotli-compressed new.dat without writing an intermediate file
+        #[arg(long)]
+        brotli: bool,
     },
     /// Remove directories matching the supplied legacy debloat names
     DebloatDirectories {
@@ -158,9 +161,9 @@ fn run() -> Result<()> {
                 out,
                 images,
             } => {
-                let image = Image::open(&images, false)?;
+                let mut image = Image::open(&images, false)?;
                 let parts = super_image::partitions(&image, slot)?;
-                super_image::extract(&image, &parts, &partition, &out)
+                super_image::extract(&mut image, &parts, &partition, &out)
             }
         },
         Command::Selinux {
@@ -172,7 +175,8 @@ fn run() -> Result<()> {
             transfer_list,
             new_dat,
             output,
-        } => legacy::convert(&transfer_list, &new_dat, &output),
+            brotli,
+        } => legacy::convert(&transfer_list, &new_dat, &output, brotli),
         Command::DebloatDirectories { root, names } => debloat::directories(&root, &names),
         Command::ApkManifest { path, field } => apk::manifest(&path, field),
         Command::IndexApkPackages { workers } => apk::index_packages(workers),

@@ -1,7 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
@@ -45,15 +45,63 @@ impl Data {
             } => {
                 files[file].read_exact_at(buf, start + offset)?;
             }
-            Self::Fill(pattern) => {
-                let phase = (offset % 4) as usize;
-                for (i, byte) in buf.iter_mut().enumerate() {
-                    *byte = pattern[(phase + i) % 4];
-                }
-            }
+            Self::Fill(pattern) => fill(buf, pattern, offset),
         }
         Ok(())
     }
+}
+
+fn fill(buf: &mut [u8], mut pattern: [u8; 4], offset: u64) {
+    pattern.rotate_left((offset % 4) as usize);
+    let (words, remainder) = buf.as_chunks_mut::<4>();
+    words.fill(pattern);
+    remainder.copy_from_slice(&pattern[..remainder.len()]);
+}
+
+// Android sparse CRC is calculated per source segment. Holes are zeros even
+// where another segment supplies data at the same logical offset.
+enum CrcChunk {
+    Data(u64, Option<Data>),
+    Checksum(u32),
+}
+
+fn verify_sparse_crc(files: &[File], chunks: &[CrcChunk], checksum: u32) -> Result<()> {
+    if checksum == 0
+        && !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, CrcChunk::Checksum(_)))
+    {
+        return Ok(());
+    }
+    let mut crc = crc32fast::Hasher::new();
+    let mut buf = vec![0; BUFFER_SIZE];
+    for chunk in chunks {
+        match *chunk {
+            CrcChunk::Checksum(expected) => {
+                ensure!(
+                    crc.clone().finalize() == expected,
+                    "sparse CRC chunk mismatch"
+                );
+            }
+            CrcChunk::Data(size, data) => {
+                let mut done = 0;
+                while done < size {
+                    let count = (size - done).min(buf.len() as u64) as usize;
+                    let slice = &mut buf[..count];
+                    match data {
+                        Some(data) => data.read(files, done, slice)?,
+                        None => slice.fill(0),
+                    }
+                    crc.update(slice);
+                    done += count as u64;
+                }
+            }
+        }
+    }
+    if checksum != 0 {
+        ensure!(crc.finalize() == checksum, "sparse header CRC mismatch");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -177,12 +225,7 @@ impl Image {
         let mut output = 0u64;
         let mut chunk = [0; 12];
         let mut word = [0; 4];
-        let mut crc = crc32fast::Hasher::new();
-        let mut buf = if verify_crc {
-            vec![0; BUFFER_SIZE]
-        } else {
-            Vec::new()
-        };
+        let mut crc_chunks = Vec::new();
         for _ in 0..chunks {
             self.files[index].read_exact_at(&mut chunk, input)?;
             let size = block * u64::from(u32le(&chunk, 4));
@@ -210,27 +253,14 @@ impl Image {
                 0xcac4 if payload_len == 4 && size == 0 => {
                     if verify_crc {
                         self.files[index].read_exact_at(&mut word, payload)?;
-                        ensure!(
-                            crc.clone().finalize() == u32le(&word, 0),
-                            "sparse CRC chunk mismatch"
-                        );
+                        crc_chunks.push(CrcChunk::Checksum(u32le(&word, 0)));
                     }
                     None
                 }
                 _ => bail!("invalid sparse chunk 0x{:04x}", u16le(&chunk, 0)),
             };
-            if verify_crc {
-                let mut done = 0;
-                while done < size {
-                    let count = (size - done).min(buf.len() as u64) as usize;
-                    let slice = &mut buf[..count];
-                    match data {
-                        Some(data) => data.read(&self.files, done, slice)?,
-                        None => slice.fill(0),
-                    }
-                    crc.update(slice);
-                    done += count as u64;
-                }
+            if verify_crc && size > 0 {
+                crc_chunks.push(CrcChunk::Data(size, data));
             }
             if let Some(data) = data {
                 self.overlay(output, end, data);
@@ -242,9 +272,8 @@ impl Image {
             output == length && input == file_len,
             "sparse length or chunk count mismatch"
         );
-        let checksum = u32le(&header, 24);
-        if verify_crc && checksum != 0 {
-            ensure!(crc.finalize() == checksum, "sparse header CRC mismatch");
+        if verify_crc {
+            verify_sparse_crc(&self.files, &crc_chunks, u32le(&header, 24))?;
         }
         Ok(())
     }
@@ -285,7 +314,7 @@ impl Image {
         Ok(())
     }
 
-    pub fn copy(&self, start: u64, count: u64, dest: &mut File, buf: &mut [u8]) -> Result<()> {
+    pub fn copy(&mut self, start: u64, count: u64, dest: &mut File, buf: &mut [u8]) -> Result<()> {
         let end = self.end(start, count)?;
         let mut pos = start;
         while pos < end {
@@ -293,6 +322,24 @@ impl Image {
             match data {
                 None | Some((Data::Fill([0, 0, 0, 0]), _)) => {
                     dest.seek(SeekFrom::Current((next - pos).try_into()?))?;
+                    pos = next;
+                }
+                Some((
+                    Data::Raw {
+                        file,
+                        offset: start,
+                    },
+                    offset,
+                )) => {
+                    // std copies between regular Linux files using kernel transfer
+                    // where supported, with a buffered fallback on other filesystems.
+                    let mut source = &self.files[file];
+                    source.seek(SeekFrom::Start(start + offset))?;
+                    let count = next - pos;
+                    ensure!(
+                        io::copy(&mut source.take(count), dest)? == count,
+                        "truncated image extent"
+                    );
                     pos = next;
                 }
                 Some((data, mut offset)) => {

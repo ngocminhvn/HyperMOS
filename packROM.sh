@@ -73,19 +73,6 @@ pack_partition() {
 
     [ -d "$part_dir" ] || return 0
 
-    thisSize=$(du -sb "$part_dir" | awk '{print $1}')
-    case "$pname" in
-        mi_ext) addSize=100000000 ;;
-        odm) addSize=100000000 ;;
-        system) addSize=100000000 ;;
-        vendor) addSize=100000000 ;;
-        system_ext) addSize=100000000 ;;
-        product) addSize=100000000 ;;
-        *) addSize=8054432 ;;
-    esac
-
-    thisSize=$((thisSize + addSize))
-
     local config_files=("$part_dir" "$config_dir/${pname}_fs_config" "$config_dir/${pname}_file_contexts")
     if [[ -n "${HYPERMOS_CORE_BIN:-}" ]]; then
         "$HYPERMOS_CORE_BIN" selinux "${config_files[@]}" || {
@@ -100,6 +87,19 @@ pack_partition() {
     fi
 
     if [[ "$PACK_TYPE" == "EXT" ]]; then
+        thisSize=$(du -sb "$part_dir" | awk '{print $1}')
+        case "$pname" in
+            mi_ext) addSize=100000000 ;;
+            odm) addSize=100000000 ;;
+            system) addSize=100000000 ;;
+            vendor) addSize=100000000 ;;
+            system_ext) addSize=100000000 ;;
+            product) addSize=100000000 ;;
+            *) addSize=8054432 ;;
+        esac
+
+        thisSize=$((thisSize + addSize))
+
         make_ext4fs -J -T "$(date +%s)"             -S "$config_dir/${pname}_file_contexts"             -l "$thisSize"             -C "$config_dir/${pname}_fs_config"             -L "$pname"             -a "$pname"             "$work_dir/build/baserom/images/${pname}.img"             "$part_dir" >/dev/null 2>&1 || {
                 error "Packing [${pname}] as EXT failed"
                 return 1

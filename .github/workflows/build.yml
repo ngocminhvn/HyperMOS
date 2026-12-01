@@ -169,11 +169,11 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y -qq android-sdk-libsparse-utils aapt strace time
-          chmod +x bin/Linux/x86_64/lpmake
+          chmod +x bin/Linux/x86_64/{lpmake,brotli}
           bench=$(mktemp -d "$RUNNER_TEMP/core-bench.XXXXXXXX")
           trap 'rm -rf -- "$bench"' EXIT
           export bench
-          mkdir "$bench"/{old,new,trace-old,trace-new}
+          mkdir "$bench"/{old,new,raw,trace-old,trace-new}
           python3 - <<'PY'
           import os, random
           from pathlib import Path
@@ -261,10 +261,13 @@ jobs:
           }
           measure "Super legacy" bash -ec "$old_super" _ "$bench/old"
           measure "Super Rust" bash -ec "$new_super" _ "$bench/new"
+          measure "Super Rust from raw" "$core" super extract -p system_a -p product_a \
+            --out "$bench/raw" "$bench/old/super.raw"
           cmp "$bench/old/parts" "$bench/new/parts"
           for part in system product; do
             cmp "$bench/${part}.img" "$bench/new/${part}_a.img"
             cmp "$bench/old/${part}_a.img" "$bench/new/${part}_a.img"
+            cmp "$bench/raw/${part}_a.img" "$bench/new/${part}_a.img"
           done
           super_old_bytes=$(du -B1 -c "$bench/old/"*.img "$bench/old/super.raw" | tail -1 | cut -f1)
           super_new_bytes=$(du -B1 -c "$bench/new/"*.img | tail -1 | cut -f1)
@@ -305,6 +308,15 @@ jobs:
           measure "Legacy OTA Python" python3 bin/Linux/x86_64/sdat2img.py "$bench/transfer.list" "$bench/system.img" "$bench/old-ota.img"
           measure "Legacy OTA Rust" "$core" sdat "$bench/transfer.list" "$bench/system.img" "$bench/new-ota.img"
           cmp "$bench/old-ota.img" "$bench/new-ota.img"
+          bin/Linux/x86_64/brotli -q 1 -c "$bench/system.img" > "$bench/system.new.dat.br"
+          measure "Brotli with intermediate" bash -ec '
+            "$repo/bin/Linux/x86_64/brotli" -d -c "$bench/system.new.dat.br" > "$bench/system.new.dat"
+            "$core" sdat "$bench/transfer.list" "$bench/system.new.dat" "$bench/old-brotli.img"
+          '
+          measure "Brotli streaming" env PATH="$repo/bin/Linux/x86_64:$PATH" \
+            "$core" sdat --brotli "$bench/transfer.list" "$bench/system.new.dat.br" "$bench/new-brotli.img"
+          cmp "$bench/old-ota.img" "$bench/old-brotli.img"
+          cmp "$bench/old-brotli.img" "$bench/new-brotli.img"
           from='sget-boolean v0, Lmiui/os/Build;->IS_GLOBAL_BUILD:Z'
           to='const/4 v0, 0x1'
           printf '%s\n' "$from" "$from" "$from" > "$bench/old.smali"

@@ -56,10 +56,13 @@ Leave it disabled to use the existing Python and shell paths.
 Core reads raw and numbered Android sparse super images, verifies liblp
 geometry and metadata hashes, and extracts selected logical partitions
 without a temporary raw super image. It also generates SELinux build
-metadata, converts full block OTA transfer lists, consolidates the directory
-pass for debloat, and verifies the counted edit in FixDelayPowerMenu.
-The current EXT4/EROFS extractors, APK package matching, Smali compilers,
-other patches and FastbootD exporter still use the established tools.
+metadata and streams full block OTA conversion from native Brotli when
+needed. Batch APK manifest lookups share a build-local package index; aapt
+handles unsupported manifests and verifies packages before the debloat
+script deletes them. The DEX reader checks identifier bounds and selects the
+DEX to disassemble for FixDelayPowerMenu. The current filesystem extractors,
+Smali compilers, other patches, and FastbootD exporter still use the
+established tools.
 
 Enable `benchmark_core` in **HyperMOS ROM Build** for the same-runner
 comparisons and cold/warm Cargo timings. Enable `validate_only` in either

@@ -269,7 +269,7 @@ pub fn partitions(image: &Image, slot: u32) -> Result<Vec<Partition>> {
 }
 
 pub fn extract(
-    image: &Image,
+    image: &mut Image,
     partitions: &[Partition],
     names: &[String],
     out: &Path,

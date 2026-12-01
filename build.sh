@@ -235,12 +235,12 @@ elif [[ ${baserom_type} == 'br' ]];then
     super_list=$(cat build/baserom/dynamic_partitions_op_list | grep "add " | awk '{ print $2 }')
     unpack "Unpacking new.dat.br"
         for brotlipart in ${super_list}; do 
-            brotli -d "build/baserom/$brotlipart.new.dat.br" >/dev/null 2>&1 || exit 1
             sdat_inputs=("build/baserom/$brotlipart.transfer.list"
                          "build/baserom/$brotlipart.new.dat"
                          "build/baserom/images/$brotlipart.img")
             if [[ -z "${HYPERMOS_CORE_BIN:-}" ]] ||
-               ! "$HYPERMOS_CORE_BIN" sdat "${sdat_inputs[@]}"; then
+               ! "$HYPERMOS_CORE_BIN" sdat --brotli "${sdat_inputs[0]}" "${sdat_inputs[1]}.br" "${sdat_inputs[2]}"; then
+                brotli -d "${sdat_inputs[1]}.br" >/dev/null 2>&1 || exit 1
                 python3 "$work_dir/bin/Linux/x86_64/sdat2img.py" "${sdat_inputs[@]}" >/dev/null || exit 1
             fi
             rm -rf build/baserom/$brotlipart.new.dat* build/baserom/$brotlipart.transfer.list build/baserom/$brotlipart.patch.*
