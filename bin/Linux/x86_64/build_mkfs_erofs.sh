@@ -100,6 +100,7 @@ CFLAGS=(
   -include "$BUILD_TMP/shim/erofs-utils-version.h"
   -I"$BUILD_TMP/erofs-utils/include"
   -I"$BUILD_TMP/shim"
+  -I/usr/include/uuid
 )
 
 mkdir -p "$BUILD_TMP/obj"
