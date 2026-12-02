@@ -50,13 +50,32 @@ else
     repack "Packing super.img"
 fi
 
-# mkfs.erofs already uses CPU internally. Two concurrent partition packers
+CPU_JOBS="$(nproc)"
+if [[ "$PACK_TYPE" == "EROFS" && "${HYPERMOS_EROFS_LEGACY:-0}" != "1" && -n "${HYPERMOS_CORE_BIN:-}" ]]; then
+    if [[ -z "${HYPERMOS_EROFS_BIN:-}" ]]; then
+        HYPERMOS_EROFS_BIN="$work_dir/build/tools/mkfs.erofs"
+        bash "$work_dir/bin/Linux/x86_64/build_mkfs_erofs.sh" "$HYPERMOS_EROFS_BIN" || {
+            error "Failed to build multithreaded AOSP mkfs.erofs"
+            exit 1
+        }
+    fi
+    if [[ -z "${HYPERMOS_EROFS_WORKERS:-}" ]]; then
+        HYPERMOS_EROFS_WORKERS="$CPU_JOBS"
+        if [ "$HYPERMOS_EROFS_WORKERS" -gt 4 ]; then
+            HYPERMOS_EROFS_WORKERS=4
+        fi
+    fi
+    if [[ "${HYPERMOS_EROFS_WORKERS}" -gt 1 ]]; then
+        PACK_JOBS="${PACK_JOBS:-1}"
+    fi
+fi
+
+# When using single-threaded legacy mkfs.erofs, two concurrent partition packers
 # are a better default on GitHub's 4-core hosted runner than four competing jobs.
 PACK_JOBS="${PACK_JOBS:-2}"
 if ! [[ "$PACK_JOBS" =~ ^[0-9]+$ ]] || [ "$PACK_JOBS" -lt 1 ]; then
     PACK_JOBS=1
 fi
-CPU_JOBS="$(nproc)"
 if [ "$PACK_JOBS" -gt "$CPU_JOBS" ]; then
     PACK_JOBS="$CPU_JOBS"
 fi
@@ -156,70 +175,7 @@ for pname in $super_list; do
     [[ -n "${scheduled_parts[$pname]:-}" ]] || pack_order+=("$pname")
 done
 
-repack "Packing partitions with up to ${PACK_JOBS} parallel jobs"
-
-if [[ "${HYPERMOS_VALIDATE_ONLY:-0}" == "1" && -n "${HYPERMOS_CORE_BIN:-}" && "$PACK_TYPE" == "EROFS" && -d "$work_dir/build/baserom/images/odm" ]]; then
-    echo "=== EROFS_ODM_BENCH_START ==="
-    odm_dir="$work_dir/build/baserom/images/odm"
-    odm_cfg="$work_dir/build/baserom/images/config"
-    "$HYPERMOS_CORE_BIN" selinux "$odm_dir" "$odm_cfg/odm_fs_config" "$odm_cfg/odm_file_contexts"
-    aosp_mkfs="$work_dir/build/tools/mkfs.erofs"
-    bash "$work_dir/bin/Linux/x86_64/build_mkfs_erofs.sh" "$aosp_mkfs" || {
-        echo "build_mkfs_erofs.sh failed"
-        exit 1
-    }
-    bench_tmp="$work_dir/build/erofs_bench"
-    rm -rf "$bench_tmp"; mkdir -p "$bench_tmp"
-    /usr/bin/time -f "odm_legacy: wall=%e s user=%U s sys=%S s rss=%M KiB io=%I/%O" \
-        mkfs.erofs --quiet -zlz4hc,9 --mount-point odm \
-        --fs-config-file="$odm_cfg/odm_fs_config" --file-contexts="$odm_cfg/odm_file_contexts" \
-        "$bench_tmp/odm_legacy.img" "$odm_dir" 2>&1
-    echo "odm_legacy_size=$(stat -c%s "$bench_tmp/odm_legacy.img")"
-    "$HYPERMOS_CORE_BIN" validate image --filesystem erofs "$bench_tmp/odm_legacy.img"
-
-    snapshot_erofs() {
-        local img="$1" tag="$2"
-        local stem
-        stem=$(basename "$img" .img)
-        local out="$bench_tmp/extract_${tag}"
-        rm -rf "$out"; mkdir -p "$out"
-        "$work_dir/bin/Linux/x86_64/extract.erofs" -x -i "$img" -o "$out" >/dev/null 2>&1 || {
-            echo "extract.erofs failed for $img"
-            return 1
-        }
-        (cd "$out/$stem" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$bench_tmp/${tag}.sha256"
-        (cd "$out/$stem" && find . -type l -printf '%P -> %l\n' | LC_ALL=C sort) > "$bench_tmp/${tag}.symlinks"
-        (cd "$out/$stem" && find . -type f -links +1 -printf '%n %P\n' | LC_ALL=C sort) > "$bench_tmp/${tag}.hardlinks"
-        LC_ALL=C sort "$out/config/${stem}_fs_config" > "$bench_tmp/${tag}.fs_config"
-        LC_ALL=C sort "$out/config/${stem}_file_contexts" > "$bench_tmp/${tag}.file_contexts"
-        if command -v getfattr >/dev/null 2>&1; then
-            (cd "$out/$stem" && getfattr -h -R -d -m - . 2>/dev/null) > "$bench_tmp/${tag}.xattr"
-        else
-            : > "$bench_tmp/${tag}.xattr"
-        fi
-    }
-    snapshot_erofs "$bench_tmp/odm_legacy.img" "legacy"
-
-    for w in 1 2 4; do
-        /usr/bin/time -f "odm_w${w}: wall=%e s user=%U s sys=%S s rss=%M KiB io=%I/%O" \
-            "$aosp_mkfs" --quiet --workers="$w" -zlz4hc,9 --mount-point odm \
-            --fs-config-file="$odm_cfg/odm_fs_config" --file-contexts="$odm_cfg/odm_file_contexts" \
-            "$bench_tmp/odm_w${w}.img" "$odm_dir" 2>&1
-        echo "odm_w${w}_size=$(stat -c%s "$bench_tmp/odm_w${w}.img")"
-        "$HYPERMOS_CORE_BIN" validate image --filesystem erofs "$bench_tmp/odm_w${w}.img"
-        snapshot_erofs "$bench_tmp/odm_w${w}.img" "w${w}"
-        for kind in sha256 symlinks hardlinks fs_config file_contexts xattr; do
-            if cmp -s "$bench_tmp/legacy.${kind}" "$bench_tmp/w${w}.${kind}"; then
-                echo "odm_w${w}_cmp_${kind}=PASS"
-            else
-                echo "odm_w${w}_cmp_${kind}=DIFF"
-                diff -u "$bench_tmp/legacy.${kind}" "$bench_tmp/w${w}.${kind}" | head -n 20 || true
-            fi
-        done
-    done
-    rm -rf "$bench_tmp"
-    echo "=== EROFS_ODM_BENCH_END ==="
-fi
+repack "Packing partitions with up to ${PACK_JOBS} parallel jobs (erofs_workers=${HYPERMOS_EROFS_WORKERS:-legacy})"
 pack_failed=0
 running_jobs=0
 
