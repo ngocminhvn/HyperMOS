@@ -79,29 +79,87 @@ find_jar() {  # name [optional]
   (( ${#m[@]} )) && printf '%s\n' "${m[0]}" || true
 }
 
-dex_disassemble() {  # jar out_root
-  local jar="$1" out="$2" dex
-  rm -rf "$out"; mkdir -p "$out/dex"
+KAORIOS_JVM_CALLS=0
+KAORIOS_DISASSEMBLE_CALLS=0
+KAORIOS_ASSEMBLE_CALLS=0
+
+dex_disassemble() {  # jar out_root [dex_names...]
+  local jar="$1" out="$2"; shift 2
+  local dex base
+  local -A only=()
+  if (( $# > 0 )); then
+    for base in "$@"; do only["$base"]=1; done
+  fi
+  rm -rf "$out"; mkdir -p "$out/dex" "$out/smali"
   unzip -j -o -q "$jar" 'classes*.dex' -d "$out/dex"
   for dex in "$out"/dex/classes*.dex; do
-    java -jar "$BAKSMALI" d --api "$SMALI_API" "$dex" -o "$out/smali/$(basename "$dex").out"
+    [ -f "$dex" ] || continue
+    base=$(basename "$dex")
+    if (( $# > 0 )) && [[ -z "${only[$base]:-}" ]]; then
+      continue
+    fi
+    KAORIOS_JVM_CALLS=$((KAORIOS_JVM_CALLS + 1))
+    KAORIOS_DISASSEMBLE_CALLS=$((KAORIOS_DISASSEMBLE_CALLS + 1))
+    java -jar "$BAKSMALI" d --api "$SMALI_API" "$dex" -o "$out/smali/$base.out"
   done
 }
 
 tree_hash() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1; }
 
-# Extra pass: disassemble all DEX, run $2 on the smali root, rebuild only the
-# changed DEX, repack, re-disassemble the candidate and run $3 on it.
-smali_pass() {  # jar patch_fn verify_fn
-  local jar="$1" patch_fn="$2" verify_fn="$3" root="$TEMP_ROOT/pass" dir name
-  local -A before=()
-  dex_disassemble "$jar" "$root"
-  for dir in "$root"/smali/*.out; do before[$(basename "$dir")]=$(tree_hash "$dir"); done
+# Extra pass: disassemble targeted (or all) DEX, run $2 on the smali root, rebuild
+# only the changed DEX, repack, re-disassemble only target classes/DEX and run $3.
+smali_pass() {  # jar patch_fn verify_fn [descriptors...]
+  local jar="$1" patch_fn="$2" verify_fn="$3"; shift 3
+  local root="$TEMP_ROOT/pass" dir name dex base
+  local -A before=() target_dex=() dex_classes=()
+  local targeted_list=()
+
+  if (( $# > 0 )) && [[ -n "${HYPERMOS_CORE_BIN:-}" && -x "${HYPERMOS_CORE_BIN}" ]]; then
+    rm -rf "$root"; mkdir -p "$root/dex" "$root/smali"
+    unzip -j -o -q "$jar" 'classes*.dex' -d "$root/dex"
+    local desc_args=() d
+    for d in "$@"; do desc_args+=(--descriptor "$d"); done
+    local map_out=""
+    if map_out=$("$HYPERMOS_CORE_BIN" dex-find-classes --allow-missing --map "${desc_args[@]}" "$root"/dex/classes*.dex 2>/dev/null); then
+      local cls path
+      while IFS=$'\t' read -r cls path; do
+        [[ -n "$cls" && -n "$path" ]] || continue
+        base=$(basename "$path")
+        target_dex["$base"]=1
+        if [[ -n "${dex_classes[$base]:-}" ]]; then
+          dex_classes["$base"]="${dex_classes[$base]},$cls"
+        else
+          dex_classes["$base"]="$cls"
+        fi
+      done <<< "$map_out"
+      for base in "${!target_dex[@]}"; do
+        targeted_list+=("$base")
+      done
+    fi
+  fi
+
+  if (( ${#targeted_list[@]} > 0 )); then
+    for base in "${targeted_list[@]}"; do
+      KAORIOS_JVM_CALLS=$((KAORIOS_JVM_CALLS + 1))
+      KAORIOS_DISASSEMBLE_CALLS=$((KAORIOS_DISASSEMBLE_CALLS + 1))
+      java -jar "$BAKSMALI" d --api "$SMALI_API" "$root/dex/$base" -o "$root/smali/$base.out"
+    done
+  else
+    dex_disassemble "$jar" "$root"
+  fi
+
+  for dir in "$root"/smali/*.out; do
+    [ -d "$dir" ] || continue
+    before[$(basename "$dir")]=$(tree_hash "$dir")
+  done
   "$patch_fn" "$root/smali"
   mkdir -p "$root/built"
   for dir in "$root"/smali/*.out; do
+    [ -d "$dir" ] || continue
     name=$(basename "$dir")
     [[ "$(tree_hash "$dir")" == "${before[$name]}" ]] && continue
+    KAORIOS_JVM_CALLS=$((KAORIOS_JVM_CALLS + 1))
+    KAORIOS_ASSEMBLE_CALLS=$((KAORIOS_ASSEMBLE_CALLS + 1))
     java -jar "$SMALI" a --api "$SMALI_API" "$dir" -o "$root/built/${name%.out}"
     [[ -s "$root/built/${name%.out}" ]] || die "smali produced no ${name%.out}"
   done
@@ -110,7 +168,18 @@ smali_pass() {  # jar patch_fn verify_fn
     (cd "$root/built" && zip -q -0 "$root/candidate.zip" classes*.dex)
   fi
   unzip -tq "$root/candidate.zip" >/dev/null
-  dex_disassemble "$root/candidate.zip" "$root/verify"
+  if (( ${#targeted_list[@]} > 0 )); then
+    rm -rf "$root/verify"; mkdir -p "$root/verify/dex" "$root/verify/smali"
+    unzip -j -o -q "$root/candidate.zip" "${targeted_list[@]}" -d "$root/verify/dex"
+    for base in "${targeted_list[@]}"; do
+      KAORIOS_JVM_CALLS=$((KAORIOS_JVM_CALLS + 1))
+      KAORIOS_DISASSEMBLE_CALLS=$((KAORIOS_DISASSEMBLE_CALLS + 1))
+      java -jar "$BAKSMALI" d --api "$SMALI_API" --classes "${dex_classes[$base]}" \
+        "$root/verify/dex/$base" -o "$root/verify/smali/$base.out"
+    done
+  else
+    dex_disassemble "$root/candidate.zip" "$root/verify"
+  fi
   "$verify_fn" "$root/verify/smali" || die "final verification failed: $verify_fn"
   cp -f "$root/candidate.zip" "$jar"
 }
@@ -152,18 +221,23 @@ SERVICES_JAR=$(find_jar services.jar)
 
 hooks_pass framework "$FRAMEWORK_JAR" --kaorios-dex "$K/app/classes.dex"
 if [[ "$ANDROID_VER" == "17" ]] && is_on "$KAORIOS_ENABLE_BUILD_SPOOF"; then
-  smali_pass "$FRAMEWORK_JAR" build_spoof build_spoof
+  smali_pass "$FRAMEWORK_JAR" build_spoof build_spoof \
+    'Landroid/os/Build;' 'Landroid/os/Build$VERSION;'
   info "KAORIOS: Android 17 Build/Build\$VERSION spoof applied and verified"
 fi
 
 hooks_pass services "$SERVICES_JAR"
 if is_on "$KAORIOS_ENABLE_SECURE_FLAG"; then
   SECURE_ARCHIVE=services
-  smali_pass "$SERVICES_JAR" secure_flag_patch secure_flag_verify
+  smali_pass "$SERVICES_JAR" secure_flag_patch secure_flag_verify \
+    'Lcom/android/server/devicepolicy/DevicePolicyCacheImpl;' \
+    'Lcom/android/server/wm/WindowState;' \
+    'Lcom/android/server/wm/WindowStateAnimator;'
   MIUI_SERVICES_JAR=$(find_jar miui-services.jar optional)
   if [[ -n "$MIUI_SERVICES_JAR" ]]; then
     SECURE_ARCHIVE=miui-services
-    smali_pass "$MIUI_SERVICES_JAR" secure_flag_patch secure_flag_verify
+    smali_pass "$MIUI_SERVICES_JAR" secure_flag_patch secure_flag_verify \
+      'Lcom/android/server/wm/WindowManagerServiceImpl;'
   else
     info "KAORIOS: miui-services.jar not present; Xiaomi Secure Flag bypass skipped"
   fi
@@ -200,4 +274,5 @@ cp -f "$K/app/com.kousei.kaorios.xml" "$perm_dir/com.kousei.kaorios.xml"
 chmod 0644 "$app_dir/KaoriosToolbox.apk" "$perm_dir/com.kousei.kaorios.xml"
 info "KAORIOS: Toolbox installed as system_ext priv-app"
 
+info "KAORIOS: smali_pass stats: jvm_calls=$KAORIOS_JVM_CALLS disassemble=$KAORIOS_DISASSEMBLE_CALLS assemble=$KAORIOS_ASSEMBLE_CALLS"
 mods "Kaorios Toolbox done"

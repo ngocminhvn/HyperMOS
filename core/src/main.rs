@@ -74,6 +74,10 @@ enum Command {
     DexFindClasses {
         #[arg(long = "descriptor", required = true)]
         descriptors: Vec<String>,
+        #[arg(long)]
+        allow_missing: bool,
+        #[arg(long)]
+        map: bool,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
@@ -203,9 +207,12 @@ fn run() -> Result<()> {
         Command::IndexApkPackages { workers } => apk::index_packages(workers),
         Command::DexInspect { path } => dex::inspect(&path),
         Command::DexFindClass { basename, paths } => dex::find_class(&paths, &basename),
-        Command::DexFindClasses { descriptors, paths } => {
-            dex::find_descriptors(&paths, &descriptors)
-        }
+        Command::DexFindClasses {
+            descriptors,
+            allow_missing,
+            map,
+            paths,
+        } => dex::find_descriptors(&paths, &descriptors, allow_missing, map),
         Command::ExtractErofs {
             root,
             extractor,

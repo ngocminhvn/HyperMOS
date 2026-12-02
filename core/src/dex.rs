@@ -249,7 +249,12 @@ enum ClassQuery<'a> {
     Descriptor(&'a str),
 }
 
-fn find_classes(paths: &[PathBuf], queries: &[ClassQuery<'_>]) -> Result<()> {
+fn find_classes(
+    paths: &[PathBuf],
+    queries: &[ClassQuery<'_>],
+    allow_missing: bool,
+    map_output: bool,
+) -> Result<()> {
     let mut owners = vec![None; queries.len()];
     for path in paths {
         visit(path, |header, file, len, _| {
@@ -270,11 +275,21 @@ fn find_classes(paths: &[PathBuf], queries: &[ClassQuery<'_>]) -> Result<()> {
         .with_context(|| format!("index {}", path.display()))?;
     }
     ensure!(
-        owners.iter().all(Option::is_some),
+        allow_missing || owners.iter().all(Option::is_some),
         "class missing from DEX inputs"
     );
-    for owner in owners.into_iter().flatten() {
-        println!("{}", owner.display());
+    for (query, owner) in queries.iter().zip(owners) {
+        let Some(owner) = owner else {
+            continue;
+        };
+        if map_output {
+            let label = match query {
+                ClassQuery::Basename(name) | ClassQuery::Descriptor(name) => name,
+            };
+            println!("{label}\t{}", owner.display());
+        } else {
+            println!("{}", owner.display());
+        }
     }
     Ok(())
 }
@@ -285,10 +300,15 @@ pub fn find_class(paths: &[PathBuf], basename: &str) -> Result<()> {
         !basename.is_empty() && !basename.contains('/'),
         "expected a Smali basename"
     );
-    find_classes(paths, &[ClassQuery::Basename(basename)])
+    find_classes(paths, &[ClassQuery::Basename(basename)], false, false)
 }
 
-pub fn find_descriptors(paths: &[PathBuf], descriptors: &[String]) -> Result<()> {
+pub fn find_descriptors(
+    paths: &[PathBuf],
+    descriptors: &[String],
+    allow_missing: bool,
+    map_output: bool,
+) -> Result<()> {
     for name in descriptors {
         ensure!(
             name.len() > 2
@@ -302,5 +322,5 @@ pub fn find_descriptors(paths: &[PathBuf], descriptors: &[String]) -> Result<()>
         .iter()
         .map(|name| ClassQuery::Descriptor(name))
         .collect::<Vec<_>>();
-    find_classes(paths, &queries)
+    find_classes(paths, &queries, allow_missing, map_output)
 }

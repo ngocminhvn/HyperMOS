@@ -818,7 +818,23 @@ patch_framework() {
 
   log "Starting Android 16 framework.jar patch"
   local decompile_dir
+  COREPATCH_TARGET_CLASSES="
+    Landroid/content/pm/PackageParser;
+    Landroid/content/pm/PackageParser\$PackageParserException;
+    Landroid/content/pm/PackageParser\$SigningDetails;
+    Landroid/content/pm/SigningDetails;
+    Landroid/util/apk/ApkSignatureSchemeV2Verifier;
+    Landroid/util/apk/ApkSignatureSchemeV3Verifier;
+    Landroid/util/apk/ApkSignatureVerifier;
+    Landroid/util/apk/ApkSigningBlockUtils;
+    Landroid/util/jar/StrictJarVerifier;
+    Landroid/util/jar/StrictJarFile;
+    Lcom/android/internal/pm/pkg/parsing/ParsingPackageUtils;
+    Landroid/app/Instrumentation;
+  "
+  COREPATCH_FORCE_DEX=""
   decompile_dir=$(decompile_jar "$framework_path") || return 1
+  unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX
 
   # Apply feature-specific patches based on flags
   apply_framework_signature_patches "$decompile_dir"
@@ -986,7 +1002,12 @@ patch_services() {
     log "Using existing services decompile dir: $external_dir"
     decompile_dir="$external_dir"
   else
+    if [ "$FEATURE_DISABLE_SIGNATURE_VERIFICATION" -eq 0 ]; then
+      COREPATCH_TARGET_CLASSES="Lcom/android/server/voiceinteraction/VoiceInteractionManagerService\$VoiceInteractionManagerServiceStub;"
+      COREPATCH_FORCE_DEX=""
+    fi
     decompile_dir=$(decompile_jar "$services_path") || return 1
+    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX
   fi
 
   # Apply feature-specific patches based on flags
@@ -1109,7 +1130,55 @@ patch_miui_services() {
     log "Using existing miui-services decompile dir: $external_dir"
     decompile_dir="$external_dir"
   else
+    COREPATCH_TARGET_CLASSES="
+      Lcom/android/server/am/ActivityManagerServiceImpl;
+      Lcom/android/server/am/BroadcastQueueModernStubImpl;
+      Lcom/android/server/am/MiProcessTracker;
+      Lcom/android/server/am/MutableActivityManagerShellCommandStubImpl;
+      Lcom/android/server/am/PreStartFeedbackImpl;
+      Lcom/android/server/am/ProcessManagerService;
+      Lcom/android/server/am/ProcessPolicy;
+      Lcom/android/server/am/ProcessSceneCleaner;
+      Lcom/android/server/audio/AudioServiceStubImpl;
+      Lcom/android/server/clipboard/ClipboardChecker;
+      Lcom/android/server/clipboard/ClipboardServiceStubImpl;
+      Lcom/android/server/devicepolicy/DevicePolicyManagerServiceStubImpl;
+      Lcom/android/server/input/InputManagerServiceStubImpl;
+      Lcom/android/server/inputmethod/InputMethodManagerServiceImpl;
+      Lcom/android/server/inputmethod/SecurityInputMethodSwitcher;
+      Lcom/android/server/inputmethod/SogouInputMethodSwitcher;
+      Lcom/android/server/job/JobServiceContextImpl;
+      Lcom/android/server/location/gnss/datacollect/GnssEventTrackingImpl;
+      Lcom/android/server/location/gnss/enhance/EnhanceUtils;
+      Lcom/android/server/location/gnss/gnssSelfRecovery/Utils;
+      Lcom/android/server/location/gnss/operators/GnssForKtCustomImpl;
+      Lcom/android/server/location/gnss/GnssLocationProviderImpl;
+      Lcom/android/server/location/util/GnssCustFeatureHelper;
+      Lcom/android/server/location/GnssCollectDataImpl;
+      Lcom/android/server/location/MiuiBlurLocationManagerImpl;
+      Lcom/android/server/notification/NotificationManagerServiceImpl;
+      Lcom/android/server/pm/PackageManagerServiceImpl;
+      Lcom/android/server/policy/MiuiShortcutTriggerHelper\$ShortcutSettingsObserver;
+      Lcom/android/server/stability/MiuiStabilityAppStateService;
+      Lcom/android/server/wm/ActivityTaskSupervisorImpl;
+      Lcom/android/server/wm/MiuiFreeFormStackDisplayStrategy;
+      Lcom/android/server/wm/MiuiSplitInputMethodImpl;
+      Lcom/android/server/wm/WindowManagerServiceImpl;
+      Lcom/android/server/DeviceIdleControllerStubImpl;
+      Lcom/android/server/ForceDarkAppListManager;
+      Lcom/miui/server/greeze/PolicyManager;
+      Lcom/miui/server/security/AppBehaviorService;
+      Lcom/miui/server/smartpower/policy/SmartArtRuntimePolicy;
+      Lcom/miui/server/smartpower/FlingOptimizeManager;
+      Lcom/miui/server/turbosched/TurboSchedManagerService;
+      Lcom/xiaomi/NetworkBoost/slaservice/GameLatencyPredict;
+      Lcom/xiaomi/NetworkBoost/slaservice/SLAAppLib;
+      Lcom/xiaomi/NetworkBoost/slaservice/SLAAppLib\$2;
+      Lmiui/app/ActivitySecurityHelper;
+    "
+    COREPATCH_FORCE_DEX=""
     decompile_dir=$(decompile_jar "$miui_services_path") || return 1
+    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX
   fi
 
   # Apply feature-specific patches based on flags
@@ -1192,7 +1261,20 @@ patch_miui_framework() {
     log "Using existing miui-framework decompile dir: $external_dir"
     decompile_dir="$external_dir"
   else
+    COREPATCH_TARGET_CLASSES="
+      Landroid/app/AppOpsManagerInjector;
+      Landroid/inputmethodservice/InputMethodServiceInjector;
+      Landroid/view/inputmethod/InputMethodManagerStubImpl;
+      Lcom/android/internal/os/AnrEnhanceImpl;
+      Lcom/miui/mishare/app/NearbyUtils;
+      Lmiui/hardware/input/shortcut/ShortcutFunctionManager;
+      Lmiui/util/HapticFeedbackUtil;
+      Lmiui/util/font/SymlinkUtils;
+      Lmiui/util/font/MultiLangHelper;
+    "
+    COREPATCH_FORCE_DEX="classes.dex"
     decompile_dir=$(decompile_jar "$miui_framework_path") || return 1
+    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX
   fi
 
   # Apply Gboard
@@ -1218,12 +1300,21 @@ FEATURE_DISABLE_SIGNATURE_VERIFICATION=0
 FEATURE_DISABLE_SECURE_FLAG=1
 init_env
 ensure_tools || exit 1
+rm -f "${WORK_DIR}/.corepatch_stats"
 
 # Patch requested JARs
 patch_framework || exit 1
 patch_services || exit 1
 patch_miui_services || exit 1
 patch_miui_framework || exit 1
+
+if [ -f "${WORK_DIR}/.corepatch_stats" ]; then
+  jvm_n=$(grep -c '^jvm$' "${WORK_DIR}/.corepatch_stats" || true)
+  dis_n=$(grep -c '^disassemble$' "${WORK_DIR}/.corepatch_stats" || true)
+  asm_n=$(grep -c '^assemble$' "${WORK_DIR}/.corepatch_stats" || true)
+  log "COREPATCH STATS: jvm_calls=$jvm_n disassemble=$dis_n assemble=$asm_n"
+  rm -f "${WORK_DIR}/.corepatch_stats"
+fi
 
 # Add patched JARs
 mv -f "framework_patched.jar" "$work_dir/build/baserom/images/system/system/framework/framework.jar" || exit 1

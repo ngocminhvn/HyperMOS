@@ -105,7 +105,15 @@ pack_partition() {
                 return 1
             }
     elif [[ "$PACK_TYPE" == "EROFS" ]]; then
-        mkfs.erofs --quiet -zlz4hc,9             --mount-point "$pname"             --fs-config-file="$config_dir/${pname}_fs_config"             --file-contexts="$config_dir/${pname}_file_contexts"             "$work_dir/build/baserom/images/${pname}.img"             "$part_dir" >/dev/null 2>&1 || {
+        local mkfs_bin="mkfs.erofs"
+        local worker_args=()
+        if [[ -n "${HYPERMOS_EROFS_BIN:-}" && -x "${HYPERMOS_EROFS_BIN}" ]]; then
+            mkfs_bin="$HYPERMOS_EROFS_BIN"
+            if [[ "${HYPERMOS_EROFS_WORKERS:-0}" =~ ^[1-9][0-9]*$ ]]; then
+                worker_args=("--workers=${HYPERMOS_EROFS_WORKERS}")
+            fi
+        fi
+        "$mkfs_bin" --quiet "${worker_args[@]}" -zlz4hc,9             --mount-point "$pname"             --fs-config-file="$config_dir/${pname}_fs_config"             --file-contexts="$config_dir/${pname}_file_contexts"             "$work_dir/build/baserom/images/${pname}.img"             "$part_dir" >/dev/null 2>&1 || {
                 error "Packing [${pname}] as EROFS failed"
                 return 1
             }
@@ -149,6 +157,55 @@ for pname in $super_list; do
 done
 
 repack "Packing partitions with up to ${PACK_JOBS} parallel jobs"
+
+if [[ "${HYPERMOS_VALIDATE_ONLY:-0}" == "1" && -n "${HYPERMOS_CORE_BIN:-}" && "$PACK_TYPE" == "EROFS" && -d "$work_dir/build/baserom/images/odm" ]]; then
+    echo "=== EROFS_ODM_BENCH_START ==="
+    odm_dir="$work_dir/build/baserom/images/odm"
+    odm_cfg="$work_dir/build/baserom/images/config"
+    "$HYPERMOS_CORE_BIN" selinux "$odm_dir" "$odm_cfg/odm_fs_config" "$odm_cfg/odm_file_contexts"
+    aosp_mkfs="$work_dir/build/tools/mkfs.erofs"
+    bash "$work_dir/bin/Linux/x86_64/build_mkfs_erofs.sh" "$aosp_mkfs"
+    bench_tmp="$work_dir/build/erofs_bench"
+    rm -rf "$bench_tmp"; mkdir -p "$bench_tmp"
+    /usr/bin/time -f "odm_legacy: wall=%e s user=%U s sys=%S s rss=%M KiB io=%I/%O" \
+        mkfs.erofs --quiet -zlz4hc,9 --mount-point odm \
+        --fs-config-file="$odm_cfg/odm_fs_config" --file-contexts="$odm_cfg/odm_file_contexts" \
+        "$bench_tmp/odm_legacy.img" "$odm_dir" 2>&1
+    echo "odm_legacy_size=$(stat -c%s "$bench_tmp/odm_legacy.img")"
+    "$HYPERMOS_CORE_BIN" validate image --filesystem erofs "$bench_tmp/odm_legacy.img"
+
+    snapshot_erofs() {
+        local img="$1" tag="$2" out="$bench_tmp/extract_$tag"
+        rm -rf "$out"; mkdir -p "$out"
+        "$work_dir/bin/Linux/x86_64/extract.erofs" -x -i "$img" -o "$out" >/dev/null 2>&1
+        (cd "$out/odm" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$bench_tmp/${tag}.sha256"
+        (cd "$out/odm" && find . -type l -printf '%P -> %l\n' | LC_ALL=C sort) > "$bench_tmp/${tag}.symlinks"
+        (cd "$out/odm" && find . -type f -links +1 -printf '%n %P\n' | LC_ALL=C sort) > "$bench_tmp/${tag}.hardlinks"
+        LC_ALL=C sort "$out/config/odm_fs_config" > "$bench_tmp/${tag}.fs_config"
+        LC_ALL=C sort "$out/config/odm_file_contexts" > "$bench_tmp/${tag}.file_contexts"
+    }
+    snapshot_erofs "$bench_tmp/odm_legacy.img" "legacy"
+
+    for w in 1 2 4; do
+        /usr/bin/time -f "odm_w${w}: wall=%e s user=%U s sys=%S s rss=%M KiB io=%I/%O" \
+            "$aosp_mkfs" --quiet --workers="$w" -zlz4hc,9 --mount-point odm \
+            --fs-config-file="$odm_cfg/odm_fs_config" --file-contexts="$odm_cfg/odm_file_contexts" \
+            "$bench_tmp/odm_w${w}.img" "$odm_dir" 2>&1
+        echo "odm_w${w}_size=$(stat -c%s "$bench_tmp/odm_w${w}.img")"
+        "$HYPERMOS_CORE_BIN" validate image --filesystem erofs "$bench_tmp/odm_w${w}.img"
+        snapshot_erofs "$bench_tmp/odm_w${w}.img" "w${w}"
+        for kind in sha256 symlinks hardlinks fs_config file_contexts; do
+            if cmp -s "$bench_tmp/legacy.${kind}" "$bench_tmp/w${w}.${kind}"; then
+                echo "odm_w${w}_cmp_${kind}=PASS"
+            else
+                echo "odm_w${w}_cmp_${kind}=DIFF"
+                diff -u "$bench_tmp/legacy.${kind}" "$bench_tmp/w${w}.${kind}" | head -n 20 || true
+            fi
+        done
+    done
+    rm -rf "$bench_tmp"
+    echo "=== EROFS_ODM_BENCH_END ==="
+fi
 pack_failed=0
 running_jobs=0
 

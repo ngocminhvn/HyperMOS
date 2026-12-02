@@ -64,6 +64,20 @@ backup_original_jar() {
   log "Backed up $jar_file -> $BACKUP_DIR/$base_name"
 }
 
+_corepatch_stat() {
+  local key="$1"
+  printf '%s\n' "$key" >> "${WORK_DIR}/.corepatch_stats" 2>/dev/null || true
+}
+
+_smali_dir_hash() {
+  local dir="$1"
+  if [ ! -d "$dir" ]; then
+    printf 'missing\n'
+    return 0
+  fi
+  (cd "$dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) | sha256sum | cut -d' ' -f1
+}
+
 # Decompile JAR using baksmali v2
 # Uses API_LEVEL if set (e.g. API_LEVEL=33 for Android 13)
 decompile_jar() {
@@ -93,16 +107,49 @@ decompile_jar() {
   fi
 
   rm -rf "$output_dir" > /dev/null 2>&1 || true
-  mkdir -p "$output_dir"
+  mkdir -p "$output_dir" "$output_dir/.orig_dex"
+  : > "$output_dir/.smali_hashes"
 
   backup_original_jar "$jar_file"
 
   # Extract all JAR contents
   unzip -o "$jar_file" -d "$output_dir" > /dev/null 2>&1
 
-  # Disassemble each DEX file with baksmali v2
+  # Determine which DEX files actually need disassembly
+  local -A selected_dex=()
+  local use_targeted=0
+  if [ -n "${COREPATCH_TARGET_CLASSES:-}" ] && [ -n "${HYPERMOS_CORE_BIN:-}" ] && [ -x "${HYPERMOS_CORE_BIN}" ]; then
+    local dex_inputs=()
+    local d
+    for d in "$output_dir"/classes*.dex; do
+      [ -f "$d" ] && dex_inputs+=("$d")
+    done
+    if [ ${#dex_inputs[@]} -gt 0 ]; then
+      local desc_args=() desc
+      for desc in ${COREPATCH_TARGET_CLASSES}; do
+        desc_args+=(--descriptor "$desc")
+      done
+      local matched_dex=""
+      if matched_dex=$("$HYPERMOS_CORE_BIN" dex-find-classes --allow-missing "${desc_args[@]}" "${dex_inputs[@]}" 2>/dev/null); then
+        use_targeted=1
+        while IFS= read -r d; do
+          [ -n "$d" ] && selected_dex["$(basename "$d")"]=1
+        done <<< "$matched_dex"
+        for d in ${COREPATCH_FORCE_DEX:-}; do
+          [ -f "$output_dir/$d" ] && selected_dex["$d"]=1
+        done
+      fi
+    fi
+  fi
+
+  # Disassemble selected (or all) DEX files with baksmali v2
   for dex in "$output_dir"/*.dex; do
     [ -f "$dex" ] || continue
+    local dex_base
+    dex_base=$(basename "$dex")
+    if [ "$use_targeted" -eq 1 ] && [ -z "${selected_dex[$dex_base]:-}" ]; then
+      continue
+    fi
     local dex_name
     dex_name=$(basename "$dex" .dex)
     local smali_dir
@@ -113,12 +160,17 @@ decompile_jar() {
       smali_dir="$output_dir/smali_${dex_name}"
     fi
 
+    _corepatch_stat jvm
+    _corepatch_stat disassemble
     java -jar "$TOOLS_DIR/baksmaliv2.jar" d $api_flag "$dex" -o "$smali_dir" || {
       err "baksmali failed to disassemble $(basename "$dex")"
       return 1
     }
-    # Remove original DEX after successful disassembly
-    [ -d "$smali_dir" ] && rm -f "$dex"
+    # Preserve original DEX in .orig_dex/ so unmodified smali dirs skip reassembly
+    if [ -d "$smali_dir" ]; then
+      mv -f "$dex" "$output_dir/.orig_dex/$dex_base"
+      printf '%s\t%s\n' "$(basename "$smali_dir")" "$(_smali_dir_hash "$smali_dir")" >> "$output_dir/.smali_hashes"
+    fi
   done
 
   log "Decompile finished: $output_dir"
@@ -162,7 +214,15 @@ recompile_jar() {
     [ -L "$link" ] && rm -f "$link"
   done
 
-  # Reassemble each smali directory -> DEX
+  local -A orig_hashes=()
+  if [ -f "$output_dir/.smali_hashes" ]; then
+    local hdir hval
+    while IFS=$'\t' read -r hdir hval; do
+      [ -n "$hdir" ] && orig_hashes["$hdir"]="$hval"
+    done < "$output_dir/.smali_hashes"
+  fi
+
+  # Reassemble each modified smali directory -> DEX; restore unchanged DEX directly
   for smali_dir in "$output_dir"/smali "$output_dir"/smali_classes*; do
     [ -d "$smali_dir" ] || continue
     local dir_name
@@ -175,6 +235,18 @@ recompile_jar() {
       dex_name="${dir_name#smali_}.dex"
     fi
 
+    if [ -f "$output_dir/.orig_dex/$dex_name" ] && [ -n "${orig_hashes[$dir_name]:-}" ]; then
+      local cur_hash
+      cur_hash=$(_smali_dir_hash "$smali_dir")
+      if [ "$cur_hash" = "${orig_hashes[$dir_name]}" ]; then
+        mv -f "$output_dir/.orig_dex/$dex_name" "$output_dir/$dex_name"
+        rm -rf "$smali_dir"
+        continue
+      fi
+    fi
+
+    _corepatch_stat jvm
+    _corepatch_stat assemble
     java -jar "$TOOLS_DIR/smaliv2.jar" a $api_flag "$smali_dir" -o "$output_dir/$dex_name" || {
       err "smali failed to assemble $dir_name"
       return 1
@@ -183,8 +255,8 @@ recompile_jar() {
     [ -f "$output_dir/$dex_name" ] && rm -rf "$smali_dir"
   done
 
-  # Remove apktool artifacts if leftover from previous runs
-  rm -f "$output_dir/apktool.yml" 2>/dev/null || true
+  # Remove internal metadata and apktool artifacts before zipping
+  rm -rf "$output_dir/.orig_dex" "$output_dir/.smali_hashes" "$output_dir/apktool.yml" 2>/dev/null || true
 
   # Create JAR (uncompressed ZIP) - try 7z first, fall back to zip
   rm -f "$WORK_DIR/$patched_jar" 2>/dev/null || true
@@ -200,6 +272,7 @@ recompile_jar() {
     }
   fi
 
+  _corepatch_stat jvm
   java -jar "$TOOLS_DIR/timestamp.jar" "$patched_jar" 1199145600
 
   log "Created patched JAR: $patched_jar"
