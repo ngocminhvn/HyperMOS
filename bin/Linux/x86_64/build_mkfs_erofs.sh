@@ -59,17 +59,28 @@ EOF
 cat > "$BUILD_TMP/shim/android-base/strings.h" << 'EOF'
 #pragma once
 #include <string>
+#include <string_view>
 #include <vector>
 namespace android::base {
-inline std::vector<std::string> Split(const std::string& s, const std::string& delimiters) {
+inline bool StartsWith(std::string_view s, std::string_view prefix) {
+  return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+}
+inline bool ConsumePrefix(std::string_view* s, std::string_view prefix) {
+  if (!StartsWith(*s, prefix)) return false;
+  s->remove_prefix(prefix.size());
+  return true;
+}
+inline std::vector<std::string> Tokenize(const std::string& s, const std::string& delimiters) {
   std::vector<std::string> result;
-  size_t base = 0;
-  size_t found;
-  while (true) {
-    found = s.find_first_of(delimiters, base);
-    result.push_back(s.substr(base, found - base));
-    if (found == s.npos) break;
-    base = found + 1;
+  size_t start = s.find_first_not_of(delimiters);
+  while (start != std::string::npos) {
+    size_t end = s.find_first_of(delimiters, start);
+    if (end == std::string::npos) {
+      result.push_back(s.substr(start));
+      break;
+    }
+    result.push_back(s.substr(start, end - start));
+    start = s.find_first_not_of(delimiters, end);
   }
   return result;
 }
