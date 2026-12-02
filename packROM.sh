@@ -132,10 +132,25 @@ pack_partition() {
                 worker_args=("--workers=${HYPERMOS_EROFS_WORKERS}")
             fi
         fi
-        "$mkfs_bin" --quiet "${worker_args[@]}" -zlz4hc,9             --mount-point "$pname"             --fs-config-file="$config_dir/${pname}_fs_config"             --file-contexts="$config_dir/${pname}_file_contexts"             "$work_dir/build/baserom/images/${pname}.img"             "$part_dir" >/dev/null 2>&1 || {
+        # Keep mkfs.erofs stderr: --quiet silences its stdout, but a
+        # failed pack used to discard stderr too, hiding the real cause
+        # (e.g. a missing path in the canned fs_config). Capture stderr
+        # and print it on failure; it is empty on success.
+        local mkfs_err=""
+        mkfs_err="$(mktemp)" || {
+            error "Packing [${pname}] as EROFS failed (cannot create temp file)"
+            return 1
+        }
+        "$mkfs_bin" --quiet "${worker_args[@]}" -zlz4hc,9             --mount-point "$pname"             --fs-config-file="$config_dir/${pname}_fs_config"             --file-contexts="$config_dir/${pname}_file_contexts"             "$work_dir/build/baserom/images/${pname}.img"             "$part_dir" >/dev/null 2>"$mkfs_err" || {
                 error "Packing [${pname}] as EROFS failed"
+                if [ -s "$mkfs_err" ]; then
+                    error "mkfs.erofs stderr:"
+                    cat "$mkfs_err" >&2
+                fi
+                rm -f "$mkfs_err"
                 return 1
             }
+        rm -f "$mkfs_err"
     else
         error "Unable to handle filesystem type: $PACK_TYPE"
         return 1

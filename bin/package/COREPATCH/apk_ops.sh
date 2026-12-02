@@ -115,7 +115,14 @@ decompile_jar() {
   # Extract all JAR contents
   unzip -o "$jar_file" -d "$output_dir" > /dev/null 2>&1
 
-  # Determine which DEX files actually need disassembly
+  # Determine which DEX files actually need disassembly.
+  # Safety: the Rust lookup may return an empty or invalid list (every
+  # target class renamed or absent on this Android version). Enabling
+  # targeted mode on such a result would skip every DEX below and the
+  # jar would be "patched" with its original classes.dex untouched.
+  # An empty/invalid result therefore falls back to full disassembly,
+  # like the legacy pipeline. A missing REQUIRED class is a hard error:
+  # the class is not in the jar at all, so no disassembly mode can help.
   local -A selected_dex=()
   local use_targeted=0
   if [ -n "${COREPATCH_TARGET_CLASSES:-}" ] && [ -n "${HYPERMOS_CORE_BIN:-}" ] && [ -x "${HYPERMOS_CORE_BIN}" ]; then
@@ -129,15 +136,47 @@ decompile_jar() {
       for desc in ${COREPATCH_TARGET_CLASSES}; do
         desc_args+=(--descriptor "$desc")
       done
-      local matched_dex=""
-      if matched_dex=$("$HYPERMOS_CORE_BIN" dex-find-classes --allow-missing "${desc_args[@]}" "${dex_inputs[@]}" 2>/dev/null); then
-        use_targeted=1
-        while IFS= read -r d; do
-          [ -n "$d" ] && selected_dex["$(basename "$d")"]=1
-        done <<< "$matched_dex"
-        for d in ${COREPATCH_FORCE_DEX:-}; do
-          [ -f "$output_dir/$d" ] && selected_dex["$d"]=1
+      # --map reports "descriptor<TAB>dex-path" per found class, so a
+      # partial match can be audited instead of silently skipped.
+      local matched_map=""
+      if matched_map=$("$HYPERMOS_CORE_BIN" dex-find-classes --allow-missing --map "${desc_args[@]}" "${dex_inputs[@]}" 2>"$output_dir/.dex_find.err"); then
+        local -A found_desc=()
+        local map_desc map_path
+        while IFS=$'\t' read -r map_desc map_path; do
+          [ -n "$map_desc" ] && [ -n "$map_path" ] || continue
+          # Only accept DEX files that really exist in this decompile dir.
+          [ -f "$map_path" ] || continue
+          found_desc["$map_desc"]=1
+          selected_dex["$(basename "$map_path")"]=1
+        done <<< "$matched_map"
+        # Audit the match before trusting it.
+        local missing_required=() req is_required
+        for desc in ${COREPATCH_TARGET_CLASSES}; do
+          [ -n "${found_desc[$desc]:-}" ] && continue
+          is_required=0
+          for req in ${COREPATCH_REQUIRED_CLASSES:-}; do
+            [ "$req" = "$desc" ] && is_required=1 && break
+          done
+          if [ "$is_required" -eq 1 ]; then
+            missing_required+=("$desc")
+          else
+            warn "CorePatch: optional target class not found (may be absent on this Android version): $desc"
+          fi
         done
+        if [ ${#missing_required[@]} -gt 0 ]; then
+          err "CorePatch: required target class(es) missing from ${jar_file##*/}: ${missing_required[*]}"
+          return 1
+        fi
+        if [ ${#selected_dex[@]} -gt 0 ]; then
+          use_targeted=1
+          for d in ${COREPATCH_FORCE_DEX:-}; do
+            [ -f "$output_dir/$d" ] && selected_dex["$d"]=1
+          done
+        else
+          warn "CorePatch: no target class found in ${jar_file##*/}; falling back to full disassembly"
+        fi
+      else
+        warn "CorePatch: dex-find-classes failed for ${jar_file##*/} (see $output_dir/.dex_find.err); falling back to full disassembly"
       fi
     fi
   fi
@@ -172,6 +211,34 @@ decompile_jar() {
       printf '%s\t%s\n' "$(basename "$smali_dir")" "$(_smali_dir_hash "$smali_dir")" >> "$output_dir/.smali_hashes"
     fi
   done
+
+  # Record the CorePatch attempt for recompile_jar to verify against.
+  # recompile_jar must prove the mandatory patches really landed instead
+  # of trusting the patch helpers' exit codes (they only warn on a miss).
+  # The marker also carries the decompile-time hash of every required
+  # class file, so recompile can check that each one actually changed.
+  if [ -n "${COREPATCH_TARGET_CLASSES:-}" ]; then
+    : > "$output_dir/.corepatch_targeted"
+    if [ "$use_targeted" -eq 1 ]; then
+      printf 'mode=targeted\n' >> "$output_dir/.corepatch_targeted"
+    else
+      printf 'mode=full\n' >> "$output_dir/.corepatch_targeted"
+    fi
+    local req req_rel req_file req_dir
+    for req in ${COREPATCH_REQUIRED_CLASSES:-}; do
+      req_rel="${req#L}"
+      req_rel="${req_rel%;}.smali"
+      req_file=""
+      for req_dir in "$output_dir"/smali "$output_dir"/smali_classes*; do
+        [ -f "$req_dir/$req_rel" ] && req_file="$req_dir/$req_rel" && break
+      done
+      if [ -z "$req_file" ]; then
+        err "CorePatch: required class $req was found in DEX but has no disassembled smali file"
+        return 1
+      fi
+      printf 'required\t%s\t%s\t%s\n' "$req" "$(sha256sum "$req_file" | cut -d' ' -f1)" "${req_file#"$output_dir"/}" >> "$output_dir/.corepatch_targeted"
+    done
+  fi
 
   log "Decompile finished: $output_dir"
 
@@ -222,6 +289,38 @@ recompile_jar() {
     done < "$output_dir/.smali_hashes"
   fi
 
+  # CorePatch verification (only for jars that went through a targeted
+  # CorePatch decompile -- see .corepatch_targeted). Patch helpers only
+  # warn when a target is missing, so a zero exit code cannot prove a
+  # mandatory patch landed. Refuse to ship a jar that did not change.
+  if [ -f "$output_dir/.corepatch_targeted" ]; then
+    local changed_any=0 vdir vhash
+    for vdir in "${!orig_hashes[@]}"; do
+      vhash=$(_smali_dir_hash "$output_dir/$vdir")
+      if [ "$vhash" != "${orig_hashes[$vdir]}" ]; then
+        changed_any=1
+        break
+      fi
+    done
+    if [ "$changed_any" -eq 0 ]; then
+      err "CorePatch: no smali changes in $output_dir; refusing to ship an unpatched JAR"
+      return 1
+    fi
+    local vkind vdesc vsha vrel vfile
+    while IFS=$'\t' read -r vkind vdesc vsha vrel; do
+      [ "$vkind" = "required" ] || continue
+      vfile="$output_dir/$vrel"
+      if [ ! -f "$vfile" ]; then
+        err "CorePatch: required class smali missing after patching: $vdesc ($vrel)"
+        return 1
+      fi
+      if [ "$(sha256sum "$vfile" | cut -d' ' -f1)" = "$vsha" ]; then
+        err "CorePatch: required patch did not change $vdesc ($vrel)"
+        return 1
+      fi
+    done < "$output_dir/.corepatch_targeted"
+  fi
+
   # Reassemble each modified smali directory -> DEX; restore unchanged DEX directly
   for smali_dir in "$output_dir"/smali "$output_dir"/smali_classes*; do
     [ -d "$smali_dir" ] || continue
@@ -256,7 +355,7 @@ recompile_jar() {
   done
 
   # Remove internal metadata and apktool artifacts before zipping
-  rm -rf "$output_dir/.orig_dex" "$output_dir/.smali_hashes" "$output_dir/apktool.yml" 2>/dev/null || true
+  rm -rf "$output_dir/.orig_dex" "$output_dir/.smali_hashes" "$output_dir/apktool.yml" "$output_dir/.corepatch_targeted" "$output_dir/.dex_find.err" 2>/dev/null || true
 
   # Create JAR (uncompressed ZIP) - try 7z first, fall back to zip
   rm -f "$WORK_DIR/$patched_jar" 2>/dev/null || true

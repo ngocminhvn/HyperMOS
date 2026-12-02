@@ -833,8 +833,27 @@ patch_framework() {
     Landroid/app/Instrumentation;
   "
   COREPATCH_FORCE_DEX=""
+  # Required = the signature-bypass classes that
+  # apply_framework_signature_patches modifies. A missing one means the
+  # bypass is incomplete, so fail loudly instead of shipping a jar that
+  # only looks patched. Instrumentation stays version-optional here: it
+  # is only the Circle to Search target, and its patch is covered by the
+  # post-patch change check in recompile_jar, not by the per-class check.
+  COREPATCH_REQUIRED_CLASSES="
+    Landroid/content/pm/PackageParser;
+    Landroid/content/pm/PackageParser\$PackageParserException;
+    Landroid/content/pm/PackageParser\$SigningDetails;
+    Landroid/content/pm/SigningDetails;
+    Landroid/util/apk/ApkSignatureSchemeV2Verifier;
+    Landroid/util/apk/ApkSignatureSchemeV3Verifier;
+    Landroid/util/apk/ApkSignatureVerifier;
+    Landroid/util/apk/ApkSigningBlockUtils;
+    Landroid/util/jar/StrictJarVerifier;
+    Landroid/util/jar/StrictJarFile;
+    Lcom/android/internal/pm/pkg/parsing/ParsingPackageUtils;
+  "
   decompile_dir=$(decompile_jar "$framework_path") || return 1
-  unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX
+  unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX COREPATCH_REQUIRED_CLASSES
 
   # Apply feature-specific patches based on flags
   apply_framework_signature_patches "$decompile_dir"
@@ -1002,12 +1021,15 @@ patch_services() {
     log "Using existing services decompile dir: $external_dir"
     decompile_dir="$external_dir"
   else
+    # No REQUIRED classes here: the voice stub is the only target, and an
+    # empty match falls back to full disassembly. If the stub is really
+    # gone, the post-patch change check in recompile_jar refuses the jar.
     if [ "$FEATURE_DISABLE_SIGNATURE_VERIFICATION" -eq 0 ]; then
       COREPATCH_TARGET_CLASSES="Lcom/android/server/voiceinteraction/VoiceInteractionManagerService\$VoiceInteractionManagerServiceStub;"
       COREPATCH_FORCE_DEX=""
     fi
     decompile_dir=$(decompile_jar "$services_path") || return 1
-    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX
+    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX COREPATCH_REQUIRED_CLASSES
   fi
 
   # Apply feature-specific patches based on flags
@@ -1176,9 +1198,13 @@ patch_miui_services() {
       Lcom/xiaomi/NetworkBoost/slaservice/SLAAppLib\$2;
       Lmiui/app/ActivitySecurityHelper;
     "
+    # No REQUIRED classes here: these 43 MIUI stub classes vary by ROM
+    # variant, so a missing one only warns. An empty match still falls
+    # back to full disassembly, and the post-patch change check in
+    # recompile_jar refuses a jar that did not change at all.
     COREPATCH_FORCE_DEX=""
     decompile_dir=$(decompile_jar "$miui_services_path") || return 1
-    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX
+    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX COREPATCH_REQUIRED_CLASSES
   fi
 
   # Apply feature-specific patches based on flags
@@ -1272,9 +1298,13 @@ patch_miui_framework() {
       Lmiui/util/font/SymlinkUtils;
       Lmiui/util/font/MultiLangHelper;
     "
+    # No REQUIRED classes here: these stub classes vary by ROM variant.
+    # COREPATCH_FORCE_DEX only supplements a non-empty match; an empty
+    # match falls back to full disassembly, and the post-patch change
+    # check in recompile_jar refuses a jar that did not change at all.
     COREPATCH_FORCE_DEX="classes.dex"
     decompile_dir=$(decompile_jar "$miui_framework_path") || return 1
-    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX
+    unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX COREPATCH_REQUIRED_CLASSES
   fi
 
   # Apply Gboard
