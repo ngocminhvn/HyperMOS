@@ -179,16 +179,21 @@ if [[ "${HYPERMOS_VALIDATE_ONLY:-0}" == "1" && -n "${HYPERMOS_CORE_BIN:-}" && "$
 
     snapshot_erofs() {
         local img="$1" tag="$2"
+        local stem
+        stem=$(basename "$img" .img)
         local out="$bench_tmp/extract_${tag}"
         rm -rf "$out"; mkdir -p "$out"
-        "$work_dir/bin/Linux/x86_64/extract.erofs" -x -i "$img" -o "$out" >/dev/null 2>&1
-        (cd "$out/odm" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$bench_tmp/${tag}.sha256"
-        (cd "$out/odm" && find . -type l -printf '%P -> %l\n' | LC_ALL=C sort) > "$bench_tmp/${tag}.symlinks"
-        (cd "$out/odm" && find . -type f -links +1 -printf '%n %P\n' | LC_ALL=C sort) > "$bench_tmp/${tag}.hardlinks"
-        LC_ALL=C sort "$out/config/odm_fs_config" > "$bench_tmp/${tag}.fs_config"
-        LC_ALL=C sort "$out/config/odm_file_contexts" > "$bench_tmp/${tag}.file_contexts"
+        "$work_dir/bin/Linux/x86_64/extract.erofs" -x -i "$img" -o "$out" >/dev/null 2>&1 || {
+            echo "extract.erofs failed for $img"
+            return 1
+        }
+        (cd "$out/$stem" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$bench_tmp/${tag}.sha256"
+        (cd "$out/$stem" && find . -type l -printf '%P -> %l\n' | LC_ALL=C sort) > "$bench_tmp/${tag}.symlinks"
+        (cd "$out/$stem" && find . -type f -links +1 -printf '%n %P\n' | LC_ALL=C sort) > "$bench_tmp/${tag}.hardlinks"
+        LC_ALL=C sort "$out/config/${stem}_fs_config" > "$bench_tmp/${tag}.fs_config"
+        LC_ALL=C sort "$out/config/${stem}_file_contexts" > "$bench_tmp/${tag}.file_contexts"
         if command -v getfattr >/dev/null 2>&1; then
-            (cd "$out/odm" && getfattr -h -R -d -m - . 2>/dev/null) > "$bench_tmp/${tag}.xattr"
+            (cd "$out/$stem" && getfattr -h -R -d -m - . 2>/dev/null) > "$bench_tmp/${tag}.xattr"
         else
             : > "$bench_tmp/${tag}.xattr"
         fi

@@ -32,6 +32,7 @@ trap 'rm -rf "$BUILD_TMP"' EXIT
 git clone --quiet --filter=blob:none --no-checkout \
   https://android.googlesource.com/platform/external/erofs-utils "$BUILD_TMP/erofs-utils"
 git -C "$BUILD_TMP/erofs-utils" checkout --quiet "$EROFS_COMMIT"
+sed -i 's/cfg\.c_mt_workers = strtoul(/errno = 0; cfg.c_mt_workers = strtoul(/' "$BUILD_TMP/erofs-utils/mkfs/main.c"
 
 mkdir -p "$BUILD_TMP/shim/private" "$BUILD_TMP/shim/selinux" \
   "$BUILD_TMP/shim/android-base" "$BUILD_TMP/shim/cutils" "$BUILD_TMP/shim/log"
