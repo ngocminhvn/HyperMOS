@@ -32,14 +32,6 @@ source "$work_dir/bin/ddevice/getROM.sh" "$baserom" || exit 1
 rom_source="$(tr -d '\r\n' < "$work_dir/bin/ddevice/rom_source.txt")"
 info "Detected ROM source: $rom_source"
 
-profile_stage() {
-    [[ "${HYPERMOS_PROFILE_STAGES:-0}" == 1 ]] || return 0
-    local now="$EPOCHREALTIME"
-    local start="$2"
-    local elapsed=$(( (10#${now/./} - 10#${start/./}) / 1000 ))
-    printf '[TIME] %s: %d ms\n' "$1" "$elapsed"
-}
-
 phase "2/4 Extract base ROM"
 unpack_started="$EPOCHREALTIME"
 if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" && "${HYPERMOS_VALIDATE_ONLY:-0}" != "1" ]]; then
@@ -282,7 +274,8 @@ elif [[ ${is_base_rom_eu:-false} == true && ${#eu_active[@]} == 0 ]];then
 fi
 
 for part in ${super_list}; do
-    extract_partition $work_dir/build/baserom/images/${part}.img $work_dir/build/baserom/images
+    time_build_step "Unpack $part" extract_partition \
+        "$work_dir/build/baserom/images/${part}.img" "$work_dir/build/baserom/images"
     PACK_TYPE=$(cat $work_dir/bin/ddevice/fstype.txt)
 done
 echo $device_f > $work_dir/bin/ddevice/device_f.txt

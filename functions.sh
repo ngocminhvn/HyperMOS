@@ -29,6 +29,27 @@ patch() { _log_line "PATCH" "$*"; }
 
 
 
+profile_stage() {
+    [[ "${HYPERMOS_PROFILE_STAGES:-0}" == 1 ]] || return 0
+    local now="$EPOCHREALTIME"
+    local start="$2"
+    local elapsed=$(( (10#${now/./} - 10#${start/./}) / 1000 ))
+    printf '[TIME] %s: %d ms\n' "$1" "$elapsed"
+}
+
+time_build_step() {
+    local label="$1"
+    shift
+    if [[ "${HYPERMOS_PROFILE_STAGES:-0}" != 1 ]]; then
+        "$@"
+        return $?
+    fi
+    local started="$EPOCHREALTIME" status=0
+    "$@" || status=$?
+    profile_stage "$label" "$started"
+    return "$status"
+}
+
 # Read the package identity shared by build-time APK consumers.
 apk_package_name() {
     local apk="$1" name

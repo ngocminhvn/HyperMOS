@@ -60,14 +60,14 @@ metadata and streams full block OTA conversion from native Brotli when
 needed. Batch APK manifest lookups share a build-local package index; aapt
 handles unsupported manifests and verifies packages before the debloat
 script deletes them. The DEX reader checks identifier bounds and selects the
-DEX to disassemble for FixDelayPowerMenu. The current filesystem extractors,
-Smali compilers, other patches, and FastbootD exporter still use the
-established tools.
+DEX to disassemble for FixDelayPowerMenu and TNM App Privacy. The filesystem
+extractors, Smali compilers, and FastbootD exporter use the established tools.
 
 Enable `benchmark_core` in **HyperMOS ROM Build** for the same-runner
 comparisons and cold/warm Cargo timings. Enable `validate_only` in either
 workflow to build and check outputs on the runner with uploads and build
-notifications disabled.
+notifications disabled. Validation logs include elapsed times for partition
+extraction, repacking, and patch modules.
 
 Use `hypermos-core validate --help` for standalone image, super, APK/JAR, DEX
 and tree checks. Errors produce a nonzero exit code. Unresolved relative

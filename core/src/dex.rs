@@ -139,12 +139,16 @@ impl Header {
         Ok(())
     }
 
-    fn class_matches(&self, file: &File, len: u64, basename: &[u8]) -> Result<usize> {
+    fn visit_classes(
+        &self,
+        file: &File,
+        len: u64,
+        mut handle: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let strings = self.strings.bytes(file)?;
         let types = self.types.bytes(file)?;
         let classes = self.classes.bytes(file)?;
         let mut buffer = Vec::new();
-        let mut matches = 0;
         for row in classes.as_chunks::<32>().0 {
             let type_index = u32le(row, 0);
             ensure!(type_index < self.types.count, "invalid class type index");
@@ -159,11 +163,14 @@ impl Header {
                 .strip_prefix(b"L")
                 .and_then(|name| name.strip_suffix(b";"))
                 .context("invalid class descriptor")?;
-            if stripped.rsplit(|&byte| byte == b'/').next() == Some(basename) {
-                matches += 1;
-            }
+            let basename = stripped
+                .rsplit(|&byte| byte == b'/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .context("missing DEX class basename")?;
+            handle(descriptor, basename)?;
         }
-        Ok(matches)
+        Ok(())
     }
 }
 
@@ -236,32 +243,64 @@ pub fn inspect(path: &Path) -> Result<()> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum ClassQuery<'a> {
+    Basename(&'a str),
+    Descriptor(&'a str),
+}
+
+fn find_classes(paths: &[PathBuf], queries: &[ClassQuery<'_>]) -> Result<()> {
+    let mut owners = vec![None; queries.len()];
+    for path in paths {
+        visit(path, |header, file, len, _| {
+            header.visit_classes(file, len, |descriptor, basename| {
+                for (query, owner) in queries.iter().zip(&mut owners) {
+                    let (expected, actual) = match query {
+                        ClassQuery::Basename(name) => (name, basename),
+                        ClassQuery::Descriptor(name) => (name, descriptor),
+                    };
+                    if expected.as_bytes() == actual {
+                        ensure!(owner.is_none(), "ambiguous DEX class {expected}");
+                        *owner = Some(path);
+                    }
+                }
+                Ok(())
+            })
+        })
+        .with_context(|| format!("index {}", path.display()))?;
+    }
+    ensure!(
+        owners.iter().all(Option::is_some),
+        "class missing from DEX inputs"
+    );
+    for owner in owners.into_iter().flatten() {
+        println!("{}", owner.display());
+    }
+    Ok(())
+}
+
 pub fn find_class(paths: &[PathBuf], basename: &str) -> Result<()> {
     let basename = basename.strip_suffix(".smali").unwrap_or(basename);
     ensure!(
         !basename.is_empty() && !basename.contains('/'),
         "expected a Smali basename"
     );
-    let mut match_path = None;
-    for path in paths {
-        visit(path, |header, file, len, _| {
-            let matches = header.class_matches(file, len, basename.as_bytes())?;
-            ensure!(
-                matches <= 1 && (matches == 0 || match_path.is_none()),
-                "ambiguous class {basename}"
-            );
-            if matches == 1 {
-                match_path = Some(path);
-            }
-            Ok(())
-        })
-        .with_context(|| format!("index {}", path.display()))?;
+    find_classes(paths, &[ClassQuery::Basename(basename)])
+}
+
+pub fn find_descriptors(paths: &[PathBuf], descriptors: &[String]) -> Result<()> {
+    for name in descriptors {
+        ensure!(
+            name.len() > 2
+                && name.starts_with('L')
+                && name.ends_with(';')
+                && name.bytes().all(|byte| byte.is_ascii_graphic()),
+            "expected an ASCII DEX class descriptor"
+        );
     }
-    println!(
-        "{}",
-        match_path
-            .context("class missing from DEX inputs")?
-            .display()
-    );
-    Ok(())
+    let queries = descriptors
+        .iter()
+        .map(|name| ClassQuery::Descriptor(name))
+        .collect::<Vec<_>>();
+    find_classes(paths, &queries)
 }

@@ -29,19 +29,19 @@ if [[ -s "$rom_source_file" ]] &&
    [[ "$(tr -d '\r\n' < "$rom_source_file")" == "xiaomi_eu" ]]; then
   HYPERMOS_DEFER_A16_CN_PROCESSPOLICY=0 \
   HYPERMOS_PRESERVE_EU_FRAMEWORK=1 \
-    bash "$target_dir/COREPATCH/update.sh" || exit 1
+    time_build_step "CorePatch" bash "$target_dir/COREPATCH/update.sh" || exit 1
 else
   HYPERMOS_DEFER_A16_CN_PROCESSPOLICY=1 \
-    bash "$target_dir/COREPATCH/update.sh" || exit 1
+    time_build_step "CorePatch" bash "$target_dir/COREPATCH/update.sh" || exit 1
 fi
 info "PATCH 2/5: AVB"
-bash "$target_dir/DISABLE_AVB/DISABLEavb.sh" || exit 1
+time_build_step "AVB" bash "$target_dir/DISABLE_AVB/DISABLEavb.sh" || exit 1
 info "PATCH 3/5: Notification fix"
-bash "$target_dir/NOTIFICATION_FIX/notificationFIX.sh" || exit 1
+time_build_step "Notification Fix" bash "$target_dir/NOTIFICATION_FIX/notificationFIX.sh" || exit 1
 
 # Toolbox hooks and Secure Flag run after HyperMOS CorePatch.
 info "PATCH 4/5: Kaorios Toolbox"
-if ! bash "$target_dir/KAORIOS_TOOLBOX/patch.sh"; then
+if ! time_build_step "Kaorios" bash "$target_dir/KAORIOS_TOOLBOX/patch.sh"; then
   error "KAORIOS: patch failed; aborting package stage"
   exit 1
 fi
@@ -49,7 +49,7 @@ fi
 # TNM owns mandatory post-fs property reporting and China-mandatory App
 # Privacy. On EU/other, TNM preserves the previous compatibility-gated opt-out.
 info "PATCH 5/5: TNM (post-fs + China-mandatory App Privacy)"
-bash "$target_dir/TNM/patch.sh" || exit 1
+time_build_step "TNM" bash "$target_dir/TNM/patch.sh" || exit 1
 
 # TNM also edits split policy. Re-check the Kaorios service contract against
 # the final combined policy and reject stale precompiled policy caches.

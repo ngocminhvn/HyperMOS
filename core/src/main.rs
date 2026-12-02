@@ -69,6 +69,13 @@ enum Command {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    /// Find the unique DEX for each exact class descriptor, in argument order
+    DexFindClasses {
+        #[arg(long = "descriptor", required = true)]
+        descriptors: Vec<String>,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Apply and verify a counted literal Smali edit
     SmaliReplace {
         path: PathBuf,
@@ -182,6 +189,9 @@ fn run() -> Result<()> {
         Command::IndexApkPackages { workers } => apk::index_packages(workers),
         Command::DexInspect { path } => dex::inspect(&path),
         Command::DexFindClass { basename, paths } => dex::find_class(&paths, &basename),
+        Command::DexFindClasses { descriptors, paths } => {
+            dex::find_descriptors(&paths, &descriptors)
+        }
         Command::SmaliReplace {
             path,
             from,

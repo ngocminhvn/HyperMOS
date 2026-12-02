@@ -20,7 +20,8 @@ if (( ${#scripts[@]} == 0 )); then
 fi
 
 for script in "${scripts[@]}"; do
-    if ! bash "$script"; then
+    module="${script%/update.sh}"
+    if ! time_build_step "Patch ${module##*/}" bash "$script"; then
         error "UpdateFile mod failed: $script"
         exit 1
     fi

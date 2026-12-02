@@ -135,7 +135,7 @@ running_jobs=0
 
 for pname in ${super_list}; do
     if [ -d "$work_dir/build/baserom/images/$pname" ]; then
-        pack_partition "$pname" &
+        time_build_step "Pack $pname" pack_partition "$pname" &
         running_jobs=$((running_jobs + 1))
 
         if [ "$running_jobs" -ge "$PACK_JOBS" ]; then
