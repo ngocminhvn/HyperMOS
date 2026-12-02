@@ -111,7 +111,7 @@ fi
     error "SecurityCountdown: APK output is missing or corrupt"
     exit 1
 }
-[[ "$(apk_package "$tmp/SecurityCenter.apk" || true)" == "com.miui.securitycenter" ]] || {
+[[ "$(apk_package_name "$tmp/SecurityCenter.apk" || true)" == "com.miui.securitycenter" ]] || {
     error "SecurityCountdown: rebuilt Android package changed"
     exit 1
 }
