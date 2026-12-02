@@ -135,7 +135,8 @@ for pname in $super_list; do
     eligible_parts["$pname"]=1
 done
 partition_order="$work_dir/build/baserom/images/.pack-order"
-if [[ -n "${HYPERMOS_CORE_BIN:-}" && -f "$partition_order" ]]; then
+if [[ -n "${HYPERMOS_CORE_BIN:-}" && "${HYPERMOS_UNPACK_JOBS:-0}" =~ ^[1-4]$ &&
+      -f "$partition_order" ]]; then
     while IFS= read -r pname; do
         [[ "$pname" =~ ^[A-Za-z0-9_]+$ && -n "${eligible_parts[$pname]:-}" &&
            -z "${scheduled_parts[$pname]:-}" ]] || continue

@@ -280,7 +280,7 @@ fi
 read -r -a extracted_partitions <<< "${super_list//$'\n'/ }"
 images="$work_dir/build/baserom/images"
 native_ero="$work_dir/bin/Linux/x86_64/extract.erofs"
-unpack_jobs="${HYPERMOS_UNPACK_JOBS:-2}"
+unpack_jobs="${HYPERMOS_UNPACK_JOBS:-0}"
 if [[ -n "${HYPERMOS_CORE_BIN:-}" && "$unpack_jobs" =~ ^[1-4]$ && -x "$native_ero" ]] &&
    "$HYPERMOS_CORE_BIN" extract-erofs --probe --root "$images" --extractor "$native_ero" \
        "${extracted_partitions[@]}" 2>/dev/null; then
