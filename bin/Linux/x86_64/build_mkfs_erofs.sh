@@ -54,6 +54,8 @@ cat > "$BUILD_TMP/shim/selinux/android.h" << 'EOF'
 #pragma once
 EOF
 
+: > "$BUILD_TMP/shim/config.h"
+
 cat > "$BUILD_TMP/shim/android-base/strings.h" << 'EOF'
 #pragma once
 #include <string>
@@ -102,7 +104,7 @@ objs=()
 for src in "$BUILD_TMP/erofs-utils"/lib/*.c "$BUILD_TMP/erofs-utils"/mkfs/*.c "$BUILD_TMP/shim/fs_config_stub.c"; do
   base=$(basename "$src")
   case "$base" in
-    compressor_libdeflate.c|compressor_libzstd.c) continue ;;
+    compressor_libdeflate.c|compressor_liblzma.c|compressor_libzstd.c) continue ;;
   esac
   obj="$BUILD_TMP/obj/${base%.c}.o"
   gcc "${CFLAGS[@]}" -c "$src" -o "$obj"

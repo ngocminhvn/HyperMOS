@@ -175,45 +175,7 @@ pushd "out/${os_type}_${device_code}_${base_rom_code}/" || exit 1
 archive="${os_type}_${device_code}_${base_rom_code}.zip"
 rm -f "$archive"
 echo "[REPACK] - Creating ROM ZIP with 7zz (Deflate, mx=1, multithreaded)"
-if [[ "${HYPERMOS_VALIDATE_ONLY:-0}" == "1" ]]; then
-    echo "=== ZIP_BENCH_START ==="
-    /usr/bin/time -f "zip_deflate_all: wall=%e s user=%U s sys=%S s rss=%M KiB io=%I/%O" \
-        7zz a -tzip -mx=1 -mmt=on "$archive" ./* >/dev/null
-    echo "zip_deflate_all_size=$(stat -c%s "$archive")"
-    /usr/bin/time -f "zip_deflate_all_test: wall=%e s user=%U s sys=%S s rss=%M KiB io=%I/%O" \
-        7zz t "$archive" >/dev/null
-    echo "--- ZIP entry compression summary (top 15 by packed size) ---"
-    7zz l -slt "$archive" | awk '
-        /^Path = / { p=substr($0, 8) }
-        /^Size = / { s=substr($0, 8)+0 }
-        /^Packed Size = / { ps=substr($0, 15)+0 }
-        /^Method = / { m=substr($0, 10); if (s > 0) printf "%12d %12d %5.1f%% %-10s %s\n", s, ps, (ps*100.0)/s, m, p }
-    ' | sort -rn -k2 | head -n 15
-
-    if [[ -d super ]]; then
-        archive_mix="${archive%.zip}.mix.zip"
-        rm -f "$archive_mix"
-        other_entries=()
-        for e in ./*; do
-            [[ "$e" == "./super" || "$e" == "./$archive" || "$e" == "./$archive_mix" ]] && continue
-            other_entries+=("$e")
-        done
-        /usr/bin/time -f "zip_mix_super_store: wall=%e s user=%U s sys=%S s rss=%M KiB io=%I/%O" bash -ec '
-            7zz a -tzip -mx=1 -mmt=on "$1" "${@:3}" >/dev/null
-            7zz a -tzip -mx=0 "$1" ./super >/dev/null
-        ' _ "$archive_mix" "${other_entries[@]}"
-        echo "zip_mix_super_store_size=$(stat -c%s "$archive_mix")"
-        /usr/bin/time -f "zip_mix_super_store_test: wall=%e s user=%U s sys=%S s rss=%M KiB io=%I/%O" \
-            7zz t "$archive_mix" >/dev/null
-        if command -v unzip >/dev/null 2>&1; then
-            /usr/bin/time -f "zip_mix_super_store_unzip_test: wall=%e s" unzip -tq "$archive_mix" >/dev/null 2>&1 && echo "unzip_tq=PASS" || echo "unzip_tq=FAIL"
-        fi
-        rm -f "$archive_mix"
-    fi
-    echo "=== ZIP_BENCH_END ==="
-else
-    7zz a -tzip -mx=1 -mmt=on "$archive" ./* || exit 1
-fi
+7zz a -tzip -mx=1 -mmt=on "$archive" ./* || exit 1
 mv "$archive" ../ || exit 1
 popd || exit 1
 
