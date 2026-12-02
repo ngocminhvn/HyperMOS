@@ -292,8 +292,17 @@ recompile_jar() {
   # CorePatch verification (only for jars that went through a targeted
   # CorePatch decompile -- see .corepatch_targeted). Patch helpers only
   # warn when a target is missing, so a zero exit code cannot prove a
-  # mandatory patch landed. Refuse to ship a jar that did not change.
+  # mandatory patch landed. Refuse to ship a jar that did not change --
+  # but only when the jar carries REQUIRED (mandatory) classes. Jars
+  # with no required classes (services, miui-services, miui-framework)
+  # carry only optional feature patches that may legitimately have no
+  # target on a given ROM; refusing there blocked whole builds on ROMs
+  # where the optional patch simply does not apply (verified live:
+  # services.jar on OS3 308/309, Circle to Search patterns absent).
+  # A no-op on such a jar is a loud warning, not a build failure.
   if [ -f "$output_dir/.corepatch_targeted" ]; then
+    local required_count=0
+    required_count=$(grep -c $'^required\t' "$output_dir/.corepatch_targeted" || true)
     local changed_any=0 vdir vhash
     for vdir in "${!orig_hashes[@]}"; do
       vhash=$(_smali_dir_hash "$output_dir/$vdir")
@@ -303,8 +312,11 @@ recompile_jar() {
       fi
     done
     if [ "$changed_any" -eq 0 ]; then
-      err "CorePatch: no smali changes in $output_dir; refusing to ship an unpatched JAR"
-      return 1
+      if [ "$required_count" -gt 0 ]; then
+        err "CorePatch: no smali changes in $output_dir; refusing to ship an unpatched JAR"
+        return 1
+      fi
+      warn "CorePatch: no smali changes in $output_dir (no required classes for this jar); shipping the jar unchanged -- check whether the optional feature patch applies to this ROM"
     fi
     local vkind vdesc vsha vrel vfile
     while IFS=$'\t' read -r vkind vdesc vsha vrel; do

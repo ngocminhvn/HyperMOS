@@ -1022,8 +1022,10 @@ patch_services() {
     decompile_dir="$external_dir"
   else
     # No REQUIRED classes here: the voice stub is the only target, and an
-    # empty match falls back to full disassembly. If the stub is really
-    # gone, the post-patch change check in recompile_jar refuses the jar.
+    # empty match falls back to full disassembly. A total no-op only
+    # warns in recompile_jar (no required classes for this jar) instead
+    # of refusing -- the services patches are optional feature patches
+    # that may not apply to a given ROM.
     if [ "$FEATURE_DISABLE_SIGNATURE_VERIFICATION" -eq 0 ]; then
       COREPATCH_TARGET_CLASSES="Lcom/android/server/voiceinteraction/VoiceInteractionManagerService\$VoiceInteractionManagerServiceStub;"
       COREPATCH_FORCE_DEX=""
@@ -1200,8 +1202,8 @@ patch_miui_services() {
     "
     # No REQUIRED classes here: these 43 MIUI stub classes vary by ROM
     # variant, so a missing one only warns. An empty match still falls
-    # back to full disassembly, and the post-patch change check in
-    # recompile_jar refuses a jar that did not change at all.
+    # back to full disassembly, and a jar that did not change at all
+    # only warns in recompile_jar (no required classes for this jar).
     COREPATCH_FORCE_DEX=""
     decompile_dir=$(decompile_jar "$miui_services_path") || return 1
     unset COREPATCH_TARGET_CLASSES COREPATCH_FORCE_DEX COREPATCH_REQUIRED_CLASSES
