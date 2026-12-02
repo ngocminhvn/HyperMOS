@@ -37,19 +37,23 @@ unpack_started="$EPOCHREALTIME"
 if [[ "${HYPERMOS_FASTBOOTD_ONLY:-0}" != "1" && "${HYPERMOS_VALIDATE_ONLY:-0}" != "1" ]]; then
     python3 $work_dir/notify.py unpack "$repo_name" "$baserom" "$prefix_id" "$builder_id"
 fi
-if unzip -l ${baserom} | grep -q "payload.bin"; then
+if ! rom_entries="$(unzip -Z1 "$baserom")"; then
+    error "Cannot list base ROM ZIP"
+    exit 1
+fi
+if grep -Fxq "payload.bin" <<< "$rom_entries"; then
     baserom_type="payload"
     echo $baserom_type > $work_dir/bin/ddevice/romtype.txt
     unpack "Found payload.bin file"
     super_list="vendor mi_ext odm odm_dlkm system system_dlkm vendor_dlkm product product_dlkm system_ext mi_product"
     unpack "ROM validation passed."
-elif unzip -l ${baserom} | grep -q "br$";then
+elif grep -q 'br$' <<< "$rom_entries"; then
     baserom_type="br"
     echo $baserom_type > $work_dir/bin/ddevice/romtype.txt
     super_list="system vendor product odm system_ext mi_ext"
     unpack "Found broli file"
     unpack "ROM validation passed."
-elif unzip -l ${baserom} | grep -q "images/super.img*"; then
+elif grep -Eq '^images/super\.img(\.|$)' <<< "$rom_entries"; then
     unpack "Found super.img.* files"
     is_base_rom_eu=true
     baserom_type="eu_super"
@@ -273,11 +277,30 @@ elif [[ ${is_base_rom_eu:-false} == true && ${#eu_active[@]} == 0 ]];then
     [[ -n "$super_list" ]] || { error "EU: no active super partitions"; exit 1; }
 fi
 
-for part in ${super_list}; do
-    time_build_step "Unpack $part" extract_partition \
-        "$work_dir/build/baserom/images/${part}.img" "$work_dir/build/baserom/images"
-    PACK_TYPE=$(cat $work_dir/bin/ddevice/fstype.txt)
-done
+read -r -a extracted_partitions <<< "${super_list//$'\n'/ }"
+images="$work_dir/build/baserom/images"
+native_ero="$work_dir/bin/Linux/x86_64/extract.erofs"
+unpack_jobs="${HYPERMOS_UNPACK_JOBS:-2}"
+if [[ -n "${HYPERMOS_CORE_BIN:-}" && "$unpack_jobs" =~ ^[1-4]$ && -x "$native_ero" ]] &&
+   "$HYPERMOS_CORE_BIN" extract-erofs --probe --root "$images" --extractor "$native_ero" \
+       "${extracted_partitions[@]}" 2>/dev/null; then
+    free_disk="$(LC_ALL=C df -PB1 "$images" | awk 'NR == 2 {print $4}')"
+    avail_mem="$(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo)"
+    if [[ ! "$free_disk" =~ ^[0-9]+$ || ! "$avail_mem" =~ ^[0-9]+$ ]] ||
+       (( free_disk < 8589934592 || avail_mem < 4194304 )); then
+        unpack_jobs=1
+    fi
+    "$HYPERMOS_CORE_BIN" extract-erofs --root "$images" --extractor "$native_ero" \
+        --jobs "$unpack_jobs" "${extracted_partitions[@]}" || exit 1
+    PACK_TYPE=EROFS
+    printf '%s\n' "$PACK_TYPE" > "$work_dir/bin/ddevice/fstype.txt" || exit 1
+else
+    for part in ${super_list}; do
+        time_build_step "Unpack $part" extract_partition \
+            "$work_dir/build/baserom/images/${part}.img" "$work_dir/build/baserom/images"
+        PACK_TYPE=$(cat $work_dir/bin/ddevice/fstype.txt)
+    done
+fi
 echo $device_f > $work_dir/bin/ddevice/device_f.txt
 echo $device_f > $work_dir/bin/script2flash/META-INF/CNAME
 getvar=$(cat $work_dir/bin/ddevice/device_f.txt)

@@ -129,11 +129,29 @@ pack_partition() {
     return 1
 }
 
+pack_order=()
+declare -A eligible_parts scheduled_parts
+for pname in $super_list; do
+    eligible_parts["$pname"]=1
+done
+partition_order="$work_dir/build/baserom/images/.pack-order"
+if [[ -n "${HYPERMOS_CORE_BIN:-}" && -f "$partition_order" ]]; then
+    while IFS= read -r pname; do
+        [[ "$pname" =~ ^[A-Za-z0-9_]+$ && -n "${eligible_parts[$pname]:-}" &&
+           -z "${scheduled_parts[$pname]:-}" ]] || continue
+        pack_order+=("$pname")
+        scheduled_parts["$pname"]=1
+    done < "$partition_order"
+fi
+for pname in $super_list; do
+    [[ -n "${scheduled_parts[$pname]:-}" ]] || pack_order+=("$pname")
+done
+
 repack "Packing partitions with up to ${PACK_JOBS} parallel jobs"
 pack_failed=0
 running_jobs=0
 
-for pname in ${super_list}; do
+for pname in "${pack_order[@]}"; do
     if [ -d "$work_dir/build/baserom/images/$pname" ]; then
         time_build_step "Pack $pname" pack_partition "$pname" &
         running_jobs=$((running_jobs + 1))

@@ -70,7 +70,10 @@ notifications disabled. Validation logs include elapsed times for partition
 extraction, repacking, and patch modules.
 
 Use `hypermos-core validate --help` for standalone image, super, APK/JAR, DEX
-and tree checks. Errors produce a nonzero exit code. Unresolved relative
+and tree checks. For a raw EROFS-only set, Core can extract independent
+partitions in parallel with the native extractor and start larger images
+first during repack. Set `HYPERMOS_UNPACK_JOBS=0` to use sequential unpacking
+or choose a worker count from 1 to 4. Errors produce a nonzero exit code. Unresolved relative
 symlinks and use of a backup liblp copy are reported as warnings. These
 are static checks. Device boot and runtime require testing on hardware.
 A super image spanning multiple physical devices and incremental block OTA

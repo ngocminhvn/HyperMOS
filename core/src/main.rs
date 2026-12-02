@@ -3,6 +3,7 @@ mod debloat;
 mod dex;
 mod image;
 mod legacy;
+mod partition;
 mod selinux;
 mod smali;
 mod super_image;
@@ -75,6 +76,19 @@ enum Command {
         descriptors: Vec<String>,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+    },
+    /// Extract independent raw EROFS images with the existing native extractor
+    ExtractErofs {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        extractor: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        jobs: usize,
+        #[arg(long)]
+        probe: bool,
+        #[arg(required = true)]
+        partitions: Vec<String>,
     },
     /// Apply and verify a counted literal Smali edit
     SmaliReplace {
@@ -192,6 +206,13 @@ fn run() -> Result<()> {
         Command::DexFindClasses { descriptors, paths } => {
             dex::find_descriptors(&paths, &descriptors)
         }
+        Command::ExtractErofs {
+            root,
+            extractor,
+            jobs,
+            probe,
+            partitions,
+        } => partition::extract(&root, &extractor, &partitions, jobs, probe),
         Command::SmaliReplace {
             path,
             from,
