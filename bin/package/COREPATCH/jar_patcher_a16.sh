@@ -818,7 +818,25 @@ patch_framework() {
 
   log "Starting Android 16 framework.jar patch"
   local decompile_dir
-  decompile_dir=$(decompile_jar "$framework_path") || return 1
+  COREPATCH_VERIFY=1
+  COREPATCH_REQUIRED_CLASSES="
+    Landroid/content/pm/PackageParser;
+    Landroid/content/pm/PackageParser\$PackageParserException;
+    Landroid/content/pm/PackageParser\$SigningDetails;
+    Landroid/content/pm/SigningDetails;
+    Landroid/util/apk/ApkSignatureSchemeV2Verifier;
+    Landroid/util/apk/ApkSignatureSchemeV3Verifier;
+    Landroid/util/apk/ApkSignatureVerifier;
+    Landroid/util/apk/ApkSigningBlockUtils;
+    Landroid/util/jar/StrictJarVerifier;
+    Landroid/util/jar/StrictJarFile;
+    Lcom/android/internal/pm/pkg/parsing/ParsingPackageUtils;
+  "
+  decompile_dir=$(decompile_jar "$framework_path") || {
+    unset COREPATCH_VERIFY COREPATCH_REQUIRED_CLASSES
+    return 1
+  }
+  unset COREPATCH_VERIFY COREPATCH_REQUIRED_CLASSES
 
   # Apply feature-specific patches based on flags
   apply_framework_signature_patches "$decompile_dir"
