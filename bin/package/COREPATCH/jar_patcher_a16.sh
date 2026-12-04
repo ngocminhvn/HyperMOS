@@ -917,7 +917,12 @@ patch_services() {
     log "Using existing services decompile dir: $external_dir"
     decompile_dir="$external_dir"
   else
-    decompile_dir=$(decompile_jar "$services_path") || return 1
+    COREPATCH_VERIFY=1
+    decompile_dir=$(decompile_jar "$services_path") || {
+      unset COREPATCH_VERIFY COREPATCH_REQUIRED_CLASSES
+      return 1
+    }
+    unset COREPATCH_VERIFY COREPATCH_REQUIRED_CLASSES
   fi
 
   # Apply feature-specific patches based on flags
@@ -1040,7 +1045,12 @@ patch_miui_services() {
     log "Using existing miui-services decompile dir: $external_dir"
     decompile_dir="$external_dir"
   else
-    decompile_dir=$(decompile_jar "$miui_services_path") || return 1
+    COREPATCH_VERIFY=1
+    decompile_dir=$(decompile_jar "$miui_services_path") || {
+      unset COREPATCH_VERIFY COREPATCH_REQUIRED_CLASSES
+      return 1
+    }
+    unset COREPATCH_VERIFY COREPATCH_REQUIRED_CLASSES
   fi
 
   # Apply feature-specific patches based on flags
@@ -1123,7 +1133,12 @@ patch_miui_framework() {
     log "Using existing miui-framework decompile dir: $external_dir"
     decompile_dir="$external_dir"
   else
-    decompile_dir=$(decompile_jar "$miui_framework_path") || return 1
+    COREPATCH_VERIFY=1
+    decompile_dir=$(decompile_jar "$miui_framework_path") || {
+      unset COREPATCH_VERIFY COREPATCH_REQUIRED_CLASSES
+      return 1
+    }
+    unset COREPATCH_VERIFY COREPATCH_REQUIRED_CLASSES
   fi
 
   # Apply Gboard
