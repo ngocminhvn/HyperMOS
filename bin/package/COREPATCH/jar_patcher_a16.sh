@@ -884,103 +884,15 @@ patch_framework() {
 apply_services_signature_patches() {
   local decompile_dir="$1"
 
-  log "Applying signature verification patches to services.jar (Android 16)..."
+  log "Applying downgrade-only patch to services.jar..."
 
-  # Resolve smali files across classes*/ to handle layout differences in CI
-  resolve_smali_file() {
-    # $1: relative path like com/android/server/pm/PackageManagerServiceUtils.smali
-    local rel="$1"
-    local cand
-    for d in "$decompile_dir/classes" "$decompile_dir/classes2" "$decompile_dir/classes3" "$decompile_dir/classes4"; do
-      cand="$d/$rel"
-      [ -f "$cand" ] && {
-        printf "%s\n" "$cand"
-        return 0
-      }
-    done
-    # fallback to find to be safe
-    find "$decompile_dir" -type f -path "*/$rel" | head -n1
-  }
+  # Keep only the PackageManager downgrade check bypass.
+  # Signature verification, compatibility, Upgrade KeySet, Shared UID,
+  # and ReconcilePackageUtils patches remain untouched.
+  patch_return_void_methods_all "checkDowngrade" "$decompile_dir" || return 1
 
-  local pms_utils_file
-  pms_utils_file=$(resolve_smali_file "com/android/server/pm/PackageManagerServiceUtils.smali")
-  local install_package_helper_file
-  install_package_helper_file=$(resolve_smali_file "com/android/server/pm/InstallPackageHelper.smali")
-  local reconcile_package_utils_file
-  reconcile_package_utils_file=$(resolve_smali_file "com/android/server/pm/ReconcilePackageUtils.smali")
-
-  # checkDowngrade → return-void (all overloads)
-  if [ -n "$pms_utils_file" ] && [ -f "$pms_utils_file" ]; then
-    patch_return_void_methods_all "checkDowngrade" "$decompile_dir"
-    force_methods_return_const "$pms_utils_file" "verifySignatures" "0"
-    # force_methods_return_const "$pms_utils_file" "compareSignatures" "0"
-    force_methods_return_const "$pms_utils_file" "matchSignaturesCompat" "1"
-  else
-    warn "PackageManagerServiceUtils.smali not found"
-  fi
-
-  # shouldCheckUpgradeKeySetLocked may live outside PMS utils on some builds – try to pin first, then fallback to search
-  local should_check_file
-  should_check_file=$(resolve_smali_file "com/android/server/pm/KeySetManagerService.smali")
-  if [ -n "$should_check_file" ] && [ -f "$should_check_file" ]; then
-    force_methods_return_const "$should_check_file" "shouldCheckUpgradeKeySetLocked" "0"
-  else
-    method_file=$(find_smali_method_file "$decompile_dir" "shouldCheckUpgradeKeySetLocked")
-    if [ -n "$method_file" ]; then
-      force_methods_return_const "$method_file" "shouldCheckUpgradeKeySetLocked" "0"
-    else
-      warn "shouldCheckUpgradeKeySetLocked not found"
-    fi
-  fi
-
-  # Apply shared-user guard in known file path (InstallPackageHelper)
-  local invoke_pattern="invoke-interface {p5}, Lcom/android/server/pm/pkg/AndroidPackage;->isLeavingSharedUser()Z"
-  if [ -n "$install_package_helper_file" ] && [ -f "$install_package_helper_file" ]; then
-    ensure_const_before_if_for_register "$install_package_helper_file" "$invoke_pattern" "if-eqz v3, :" "v3" "1"
-  else
-    # Fallback to repo-wide search if layout differs
-    local fallback_file
-    fallback_file=$(grep -s -rl --include='*.smali' "$invoke_pattern" "$decompile_dir" 2> /dev/null | head -n1)
-    if [ -n "$fallback_file" ]; then
-      ensure_const_before_if_for_register "$fallback_file" "$invoke_pattern" "if-eqz v3, :" "v3" "1"
-    else
-      warn "InstallPackageHelper.smali not found and pattern not located"
-    fi
-  fi
-
-  if [ -n "$reconcile_package_utils_file" ] && [ -f "$reconcile_package_utils_file" ]; then
-    patch_reconcile_clinit "$reconcile_package_utils_file"
-  else
-    warn "ReconcilePackageUtils.smali not found"
-  fi
-
-  # modify_invoke_custom_methods "$decompile_dir"
-
-  # Emit robust verification logs for CI (avoid brittle hardcoded file paths)
-  log "[VERIFY] services: locating isLeavingSharedUser invoke (context)"
-  grep -s -R -n --include='*.smali' \
-    'invoke-interface {p5}, Lcom/android/server/pm/pkg/AndroidPackage;->isLeavingSharedUser()Z' \
-    "$decompile_dir" | head -n 1 || true
-
-  log "[VERIFY] services: verifySignatures/compareSignatures/matchSignaturesCompat presence"
-  grep -s -R -n --include='*.smali' '^[[:space:]]*\\.method.* verifySignatures' "$decompile_dir" | head -n 1 || true
-  grep -s -R -n --include='*.smali' '^[[:space:]]*\\.method.* compareSignatures' "$decompile_dir" | head -n 1 || true
-  grep -s -R -n --include='*.smali' '^[[:space:]]*\\.method.* matchSignaturesCompat' "$decompile_dir" | head -n 1 || true
-
-  log "[VERIFY] services: checkDowngrade methods now return-void"
-  grep -s -R -n --include='*.smali' '^[[:space:]]*\.method.*checkDowngrade' "$decompile_dir" | head -n 5 || true
-
-  log "[VERIFY] services: ReconcilePackageUtils <clinit> toggle lines"
-  local rpu_file
-  rpu_file=$(find "$decompile_dir" -type f -path "*/com/android/server/pm/ReconcilePackageUtils.smali" | head -n1)
-  if [ -n "$rpu_file" ]; then
-    grep -n '^[[:space:]]*\\.method static constructor <clinit>()V' "$rpu_file" || true
-    grep -n 'const/4 v0, 0x[01]' "$rpu_file" | head -n 5 || true
-  fi
-
-  log "Signature verification patches applied to services.jar (Android 16)"
+  log "Downgrade-only patch applied to services.jar"
 }
-
 # Apply disable secure flag patches to services.jar (Android 16)
 apply_services_disable_secure_flag() {
   local decompile_dir="$1"
