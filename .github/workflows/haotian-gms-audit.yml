@@ -1,0 +1,96 @@
+name: haotian 4.0.5.0 GMS audit dump
+
+on:
+  push:
+    branches: [audit/haotian-405-gms]
+    paths: [.github/workflows/haotian-gms-audit.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      ROM_URL: https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS4.0.5.0.XOBCNXM/haotian-ota_full-OS4.0.5.0.XOBCNXM-user-17.0-0af777b82c.zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+          persist-credentials: false
+      - name: Free space and install tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk /opt/ghc /usr/local/share/powershell /usr/share/swift || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 curl unzip brotli zstd lz4 xz-utils erofs-utils android-sdk-libsparse-utils e2fsprogs rclone zip
+          mkdir -p "$RUNNER_TEMP/hypermos-audit"
+          bash -n bin/dump/extract.sh
+      - name: Download original ROM
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/hypermos-audit"
+          python3 bin/dump/preflight.py --url "$ROM_URL"
+          python3 bin/dump/sourceforge_download.py --url "$ROM_URL" --output "$work/source.zip" --report "$work/mirror-report.json" --expected-md5 ''
+          unzip -tq "$work/source.zip"
+          sha256sum "$work/source.zip" | cut -d' ' -f1 > "$work/rom-sha256.txt"
+      - name: Extract system, system_ext and product
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/hypermos-audit"
+          bash bin/dump/extract.sh "$work/source.zip" "$work/work" base
+      - name: Discover and collect actual stock file names
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/hypermos-audit"
+          python3 - "$work" <<'PY'
+          import re, sys
+          from pathlib import Path
+          w = Path(sys.argv[1])
+          root = w / 'work/images'
+          apps = re.compile(r'powerkeeper|powerinsight|securitycenter|miuidaemon|millet|aurogon|greezer|gmscore|googleplayservices|googleservicesframework|googleloginservice|phonesky|googleaccount|gmscn|settingsprovider|permissioncontroller|systemui|cloudcontrol', re.I)
+          jars = re.compile(r'^(?:boot-)?(?:framework(?:zk)?|services(?:zk)?|miui-framework.*|miui-services.*|xiaomi-framework.*|miui-connectivity-service|miui-wifi-service|service-connectivity|service-permission|ext)(?:\\.jar)?(?:@classes)?\\.(?:jar|art|vdex|odex)$', re.I)
+          config = re.compile(r'google|gms|power|battery|millet|aurogon|greezer|freeze|whitelist|allowlist|blacklist|cloud|idle|notification|autostart|broadcast|permission|sysconfig|network', re.I)
+          targets = []
+          inventory = []
+          for p in sorted(root.rglob('*')):
+              if not p.is_file() or p.is_symlink():
+                  continue
+              rel = p.relative_to(root)
+              s = str(rel)
+              inventory.append(s)
+              ext = p.suffix.lower()
+              if (ext in ('.apk', '.odex', '.vdex', '.art') and apps.search(s)) or (ext in ('.jar', '.vdex', '.odex', '.art') and jars.search(p.name)) or ('etc' in rel.parts and (ext in ('.xml', '.json', '.conf', '.cfg', '.config', '.txt', '.rc', '.list', '.prop') or p.name.endswith('whitelist')) and config.search(s)) or p.name in ('build.prop', 'framework-res.apk'):
+                  targets.append('audit/' + s)
+          (w/'targets.txt').write_text('\n'.join(targets)+'\n')
+          (w/'inventory.txt').write_text('\n'.join(inventory)+'\n')
+          print('Selected',len(targets),'of',len(inventory),'files')
+          for name in ('powerkeeper','miui-services','securitycenter','powerinsight'):
+              if not any(name in t.lower() for t in targets):
+                  print('::warning::No matching file found for '+name)
+          PY
+          python3 bin/dump/collect.py --images "$work/work/images" --targets "$work/targets.txt" --output "$work/output" --source-url "$ROM_URL"
+          cp "$work/"{targets.txt,inventory.txt,mirror-report.json,rom-sha256.txt} "$work/output/pack-meta/"
+      - name: Upload audit files
+        uses: actions/upload-artifact@v4
+        with:
+          name: haotian-405-stock-gms-audit
+          path: ${{ runner.temp }}/hypermos-audit/output/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: haotian-405-audit-diagnostics
+          path: |
+            ${{ runner.temp }}/hypermos-audit/mirror-report.json
+            ${{ runner.temp }}/hypermos-audit/work/entries.txt
+          if-no-files-found: ignore
+          retention-days: 1
