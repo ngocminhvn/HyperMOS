@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Kaorios Toolbox v2.0.6.2 for HyperMOS.
-# script/ is byte-for-byte upstream and does the hook work and verification:
-#   framework.jar : patch-framework-a17-artifact.sh (payload import + callers)
-#   services.jar  : patch-services-a17-artifact.sh  (ComputerEngine + SystemServer)
-# This file only wires them into the ROM and adds the HyperMOS-only extras
-# (A17 Build spoof, static Secure Flag, native PIF libs, Toolbox APK).
+# Kaorios Toolbox v2.0.6.4 for HyperMOS (payload 9223d72 + libkaoripif 3a88690 + Toolbox ge166f03).
+# script/ handles hook patching and fail-closed verification:
+#   framework.jar : patch-framework-a17-artifact.sh (payload import + core/KeyStore2/ContentProvider callers)
+#   services.jar  : patch-services-a17-artifact.sh  (ComputerEngine + SystemServer + AppsFilterBase + AccessibilityManagerService)
+# This file wires them into the ROM and adds the HyperMOS-only extras
+# (A17 Build spoof, static Secure Flag, unified native PIF libs, Toolbox APK).
 # Kaorios CorePatch is intentionally not run; HyperMOS CorePatch runs before this.
 
 work_dir=$(pwd)
@@ -19,14 +19,13 @@ BAKSMALI="$work_dir/bin/apktool/baksmaliv2.jar"
 SMALI="$work_dir/bin/apktool/smaliv2.jar"
 IMAGES="$work_dir/build/baserom/images"
 
-# Pinned v2.0.6.2 release assets (SHA256SUMS of the release).
+# Pinned v2.0.6.4 release assets (Kaorios-Patcher a434984 offline payload 9223d72 + 3a88690,
+# Kaorios-Toolbox 2.0.6.4 ge166f03 APK).
 declare -A PIN=(
-  [app/classes.dex]=5d95d37c18291371d77572b338ac45277701ab659f01521c21fd7d980238a3d2
-  [app/KaoriosToolbox.apk]=1481e743b08910097fb6b29a9733d013eb911064d7cd17441edd7ee7fdff0154
-  [app/lib/arm64-v8a/libkaoripif.so]=01545baca35c0b2f95a78d7a27d4a1f632b97a66114e6ba1cc87474c687c0d84
-  [app/lib/arm64-v8a/libkaoripif_diagnostic.so]=33437268198b6f8dda461fb975eeb266d4b23a505ad1585d9819b4d02305416b
-  [app/lib/armeabi-v7a/libkaoripif.so]=153ebe54d3b0ec3e4835521c5c172ec0c4f7ea10c6cb36eecdda6065ea9b7edc
-  [app/lib/armeabi-v7a/libkaoripif_diagnostic.so]=dd491cbabfec08853ed76213b260ba286b1aa7217b361cdb8381b18aade32088
+  [app/classes.dex]=4e3e9ee4f8e2fb6a4e85bb68d9c5978be8f5b1e8598f12f59a82b3106642e2d2
+  [app/KaoriosToolbox.apk]=c96865c70698f4c21b47f63ab5123dd683d764b9e09cccd70c301d3f75220ae0
+  [app/lib/arm64-v8a/libkaoripif.so]=e057130822d7868b2250d8d7392e6fb99d094edb09bc9d60f56143526927e167
+  [app/lib/armeabi-v7a/libkaoripif.so]=00d4605f5aadd05e44a06521b9868e0ad0554ddc4456180dd939fa3db38ea9f9
 )
 
 die() { error "KAORIOS: $*"; exit 1; }
@@ -58,15 +57,16 @@ for cmd in java python3 unzip zip sha256sum find sort xargs; do
   command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
 done
 for f in "$BAKSMALI" "$SMALI" "$S/patch-framework-a17-artifact.sh" "$S/patch-services-a17-artifact.sh" \
+         "$S/patch-appsfilter-a17.py" "$S/patch-accessibility-a17.py" \
          "$S/kaorios_patcher.py" "$K/app/com.kousei.kaorios.xml"; do
   [[ -f "$f" ]] || die "missing file: $f"
 done
 for rel in "${!PIN[@]}"; do
   [[ "$(sha256sum "$K/$rel" | cut -d' ' -f1)" == "${PIN[$rel]}" ]] || die "pinned payload changed: $rel"
 done
-info "KAORIOS: verified pinned v2.0.6.2 payloads (Android $ANDROID_VER, smali API $SMALI_API)"
+info "KAORIOS: verified pinned v2.0.6.4 payloads (Android $ANDROID_VER, smali API $SMALI_API)"
 
-TEMP_ROOT="$work_dir/jar_temp/kaorios-v2062"
+TEMP_ROOT="$work_dir/jar_temp/kaorios-v2064"
 rm -rf "$TEMP_ROOT"; mkdir -p "$TEMP_ROOT"
 trap 'rm -rf "$TEMP_ROOT"' EXIT
 
@@ -145,7 +145,7 @@ hooks_pass() {  # kind jar extra_args...
   info "KAORIOS: $kind.jar hooks applied and artifact-verified"
 }
 
-mods "Kaorios Toolbox upstream 2.0.6.2 integration (Kaorios CorePatch not used)"
+mods "Kaorios Toolbox upstream 2.0.6.4 integration (Kaorios CorePatch not used)"
 
 FRAMEWORK_JAR=$(find_jar framework.jar)
 SERVICES_JAR=$(find_jar services.jar)
@@ -156,7 +156,7 @@ if [[ "$ANDROID_VER" == "17" ]] && is_on "$KAORIOS_ENABLE_BUILD_SPOOF"; then
   info "KAORIOS: Android 17 Build/Build\$VERSION spoof applied and verified"
 fi
 
-hooks_pass services "$SERVICES_JAR"
+hooks_pass services "$SERVICES_JAR" --kaorios-dex "$K/app/classes.dex"
 if is_on "$KAORIOS_ENABLE_SECURE_FLAG"; then
   SECURE_ARCHIVE=services
   smali_pass "$SERVICES_JAR" secure_flag_patch secure_flag_verify
@@ -170,8 +170,8 @@ if is_on "$KAORIOS_ENABLE_SECURE_FLAG"; then
   info "KAORIOS: static Secure Flag bypasses applied and verified"
 fi
 
-# Upstream KaoriosPifInstaller loads /system_ext/lib[64]/libkaoripif.so and
-# PifNative loads libkaoripif_diagnostic.so from the system library search path.
+# Unified native library: KaoriosPifInstaller and PifNative both load libkaoripif.so
+# from /system_ext/lib[64] (libkaoripif_diagnostic.so was merged into libkaoripif.so in v2.0.6.4).
 if is_on "$KAORIOS_ENABLE_NATIVE_PIF"; then
   for abi in arm64-v8a:lib64 armeabi-v7a:lib; do
     dst_dir="$IMAGES/system_ext/${abi##*:}"
@@ -181,14 +181,13 @@ if is_on "$KAORIOS_ENABLE_NATIVE_PIF"; then
       warn "KAORIOS: $dst_dir missing; 32-bit Native PIF skipped"
       continue
     fi
-    for lib in libkaoripif.so libkaoripif_diagnostic.so; do
-      src="$K/app/lib/${abi%%:*}/$lib"
-      cp -f "$src" "$dst_dir/$lib"
-      chmod 0644 "$dst_dir/$lib"
-      patch_file_context system_ext "/system_ext/${abi##*:}/$lib" "u:object_r:system_lib_file:s0"
-    done
+    rm -f "$dst_dir/libkaoripif_diagnostic.so"
+    src="$K/app/lib/${abi%%:*}/libkaoripif.so"
+    cp -f "$src" "$dst_dir/libkaoripif.so"
+    chmod 0644 "$dst_dir/libkaoripif.so"
+    patch_file_context system_ext "/system_ext/${abi##*:}/libkaoripif.so" "u:object_r:system_lib_file:s0"
   done
-  info "KAORIOS: Native PIF libraries installed to system_ext"
+  info "KAORIOS: Unified Native PIF libraries installed to system_ext"
 fi
 
 app_dir="$IMAGES/system_ext/priv-app/KaoriosToolbox"

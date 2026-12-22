@@ -133,7 +133,7 @@ def validate_kaorios_hook_smali(smali_text: str) -> None:
 
 
 def validate_kaorios_dex_dir(smali_dir: Path) -> Path:
-    """Disassembled kaorios dex must contain exactly one KaoriosHook with Object overload."""
+    """Disassembled kaorios dex must contain exactly one KaoriosHook with Object overload and KaoriosHooks."""
     matches = sorted(smali_dir.rglob("android/security/kaorios/KaoriosHook.smali"))
     if len(matches) == 0:
         raise ValueError("Kaorios DEX does not contain android/security/kaorios/KaoriosHook.smali")
@@ -141,15 +141,30 @@ def validate_kaorios_dex_dir(smali_dir: Path) -> Path:
         raise ValueError(f"multiple KaoriosHook.smali found in Kaorios DEX ({len(matches)})")
     hook_path = matches[0]
     validate_kaorios_hook_smali(hook_path.read_text(encoding="utf-8"))
+    hooks_matches = sorted(smali_dir.rglob("android/security/kaorios/KaoriosHooks.smali"))
+    if len(hooks_matches) != 1:
+        raise ValueError(
+            f"expected exactly one android/security/kaorios/KaoriosHooks.smali in Kaorios DEX; found {len(hooks_matches)}"
+        )
     return hook_path
 
 
-def required_caller_descriptors() -> set[str]:
+def _load_manifest_module():
     path = Path(__file__).with_name('framework_hook_manifest.py')
     spec = importlib.util.spec_from_file_location('framework_hook_manifest', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def required_caller_descriptors() -> set[str]:
+    module = _load_manifest_module()
     return {'L' + relative[:-6] + ';' for relative in module.FRAMEWORK_HOOKS}
+
+
+def optional_caller_descriptors() -> set[str]:
+    module = _load_manifest_module()
+    return {'L' + relative[:-6] + ';' for relative in getattr(module, 'OPTIONAL_FRAMEWORK_HOOKS', {})}
 
 
 def plan_patch(unpacked_dir: Path, kaorios_dex: Path | None = None,
@@ -197,10 +212,12 @@ def plan_patch(unpacked_dir: Path, kaorios_dex: Path | None = None,
             descriptor_owners[desc] = name
 
     required = required_caller_descriptors()
+    optional = optional_caller_descriptors()
+    all_callers = required | optional
     missing = required - descriptor_owners.keys()
     if require_all_callers and missing:
         raise ValueError(f'missing required framework caller owners: {sorted(missing)}')
-    caller_owners = sorted({descriptor_owners[desc] for desc in required if desc in descriptor_owners})
+    caller_owners = sorted({descriptor_owners[desc] for desc in all_callers if desc in descriptor_owners})
     kaorios_slot = kaorios_owners[0] if kaorios_owners else next_classes_slot(existing_names)
     incoming = set()
     if kaorios_dex is None:
@@ -210,13 +227,13 @@ def plan_patch(unpacked_dir: Path, kaorios_dex: Path | None = None,
         incoming = get_dex_classes(kaorios_dex.read_bytes(), strict=True)
         if KAORIOS_HOOK_DESC not in incoming:
             raise ValueError("supplied Kaorios DEX does not define KaoriosHook")
-        if incoming & required:
-            raise ValueError('supplied payload must not replace ActivityThread or other required framework callers')
+        if incoming & all_callers:
+            raise ValueError('supplied payload must not replace ActivityThread or other framework callers')
 
     payload_owners = [name for name, classes in dex_classes.items() if classes & incoming]
     spilled_classes = {}
     for caller_dex in caller_owners:
-        if caller_dex != kaorios_slot and dex_method_counts.get(caller_dex, 0) >= 65530:
+        if caller_dex != kaorios_slot and dex_method_counts.get(caller_dex, 0) >= 65520:
             spill_candidates = sorted(
                 desc for desc in dex_classes[caller_dex]
                 if desc.startswith("Landroid/security/keystore2/") and desc not in incoming

@@ -60,8 +60,7 @@ def _cmd_config() -> int:
 
 
     def assignments(config: dict[str, bool]) -> dict[str, bool]:
-        # Upstream v2.0.6.2 hooks (ActivityThread, Instrumentation, NameValueCache,
-        # ComputerEngine, SystemServer) are one fixed set, so they follow "enabled".
+        # Upstream v2.0.6.4 hooks (framework + services) are one fixed set, so they follow "enabled".
         return {
             "KAORIOS_MASTER": config["enabled"],
             "KAORIOS_ENABLE_SYSTEM_SERVER": config["enabled"],

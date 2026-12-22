@@ -191,6 +191,41 @@ def _canonicalize_parameter_aliases(body, base, width):
     return ''.join(parts)
 
 
+def _load_ops():
+    path = Path(__file__).with_name("kaorios_patcher.py")
+    spec = importlib.util.spec_from_file_location("kaorios_patcher_ops", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+PKG_STATES_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->"
+    "maybeFilterPackageStateMapForCallingUid(Landroid/util/ArrayMap;)Landroid/util/ArrayMap;"
+)
+FAKEGAPPS_SIG_SUFFIX = (
+    "(Lcom/android/server/pm/pkg/PackageStateInternal;JI)Landroid/content/pm/PackageInfo;"
+)
+FAKEGAPPS_ORIG_NAME = "generatePackageInfo$kaoriosOrig"
+FAKEGAPPS_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->"
+    "spoofFakeGAppsPackageInfo(Landroid/content/pm/PackageInfo;J)Landroid/content/pm/PackageInfo;"
+)
+FAKEGAPPS_ORIG_CALL = f"Lcom/android/server/pm/ComputerEngine;->{FAKEGAPPS_ORIG_NAME}{FAKEGAPPS_SIG_SUFFIX}"
+
+GET_PACKAGE_STATES_RE = re.compile(
+    r"(?m)^\.method[^\r\n]*[ \t]getPackageStates\(\)Landroid/util/ArrayMap;[ \t]*(?:\r?\n|$)"
+)
+FAKEGAPPS_METHOD_RE = re.compile(
+    r"(?m)^(?P<header>\.method[ \t]+(?P<mods>[^\r\n]*?)[ \t]*generatePackageInfo"
+    + re.escape(FAKEGAPPS_SIG_SUFFIX) + r"[ \t]*)(?:\r?\n|$)"
+)
+FAKEGAPPS_ORIG_METHOD_RE = re.compile(
+    r"(?m)^\.method[ \t]+[^\r\n]*[ \t]"
+    + re.escape(FAKEGAPPS_ORIG_NAME + FAKEGAPPS_SIG_SUFFIX) + r"[ \t]*(?:\r?\n|$)"
+)
+
+
 def _patch_visibility(text: str, update: bool = False) -> tuple[str, bool]:
     """Inject Kaorios HMA visibility hook into ComputerEngine.shouldFilterApplication using register-safe allocation."""
     start, end, param_count = _method_span(text)
@@ -205,8 +240,6 @@ def _patch_visibility(text: str, update: bool = False) -> tuple[str, bool]:
                 raise
 
     if count >= 1 and update:
-        # High-register hooks own parameter copies plus three scratch locals;
-        # unknown blocks cannot safely be removed by decrementing one local.
         raise ValueError('unsupported update: existing visibility hook is not a recognized valid block')
 
     if count == 1:
@@ -220,41 +253,51 @@ def _patch_visibility(text: str, update: bool = False) -> tuple[str, bool]:
     newline = "\r\n" if "\r\n" in text else "\n"
     user_param = "p5" if param_count == 7 else "p3"
     param_width = 8 if param_count == 7 else 4
+    ops = _load_ops()
 
     reg_match = REGISTERS_RE.search(body)
     loc_match = LOCALS_RE.search(body)
     updated_body = body
+    hook_reg = "v0"
+    use_high_hook = False
 
     if loc_match:
         current_locs = int(loc_match.group("num"))
-        updated_body = _canonicalize_parameter_aliases(body, current_locs, param_width)
-        new_locs = current_locs + 1
-        hook_reg = f"v{current_locs}"
-        indent = loc_match.group("indent")
-        new_loc_line = f"{indent}.locals {new_locs}{newline}"
-        updated_body = (
-            updated_body[:loc_match.start()]
-            + new_loc_line
-            + updated_body[loc_match.end():]
-        )
+        if ops._has_range_crossing_boundary(body, current_locs) or max(current_locs + param_width, current_locs) > 15:
+            use_high_hook = True
+        else:
+            canonical = _canonicalize_parameter_aliases(body, current_locs, param_width)
+            try:
+                ops._verify_register_encoding(canonical, current_locs + 1 + param_width, param_width)
+                new_locs = current_locs + 1
+                hook_reg = f"v{current_locs}"
+                updated_loc = LOCALS_RE.search(canonical)
+                if updated_loc is None:
+                    raise ValueError("missing .locals directive after parameter canonicalization")
+                indent = updated_loc.group("indent")
+                updated_body = canonical[:updated_loc.start()] + f"{indent}.locals {new_locs}{newline}" + canonical[updated_loc.end():]
+            except ValueError:
+                use_high_hook = True
     elif reg_match:
         current_regs = int(reg_match.group("num"))
         existing_locals = current_regs - param_width
         if existing_locals < 0:
             raise ValueError(f".registers {current_regs} is less than parameter count {param_width}")
-        # .registers may reference parameter slots numerically as vN. Adding a
-        # local shifts the physical parameter registers, so canonicalize those aliases
-        # to stable pN names before converting the directive to .locals.
-        updated_body = _canonicalize_parameter_aliases(body, existing_locals, param_width)
-        new_locs = existing_locals + 1
-        hook_reg = f"v{existing_locals}"
-        indent = reg_match.group("indent")
-        new_loc_line = f"{indent}.locals {new_locs}{newline}"
-        updated_body = (
-            updated_body[:reg_match.start()]
-            + new_loc_line
-            + updated_body[reg_match.end():]
-        )
+        if ops._has_range_crossing_boundary(body, existing_locals) or max(existing_locals + param_width, existing_locals) > 15:
+            use_high_hook = True
+        else:
+            canonical = _canonicalize_parameter_aliases(body, existing_locals, param_width)
+            try:
+                ops._verify_register_encoding(canonical, existing_locals + 1 + param_width, param_width)
+                new_locs = existing_locals + 1
+                hook_reg = f"v{existing_locals}"
+                updated_reg = REGISTERS_RE.search(canonical)
+                if updated_reg is None:
+                    raise ValueError("missing .registers directive after parameter canonicalization")
+                indent = updated_reg.group("indent")
+                updated_body = canonical[:updated_reg.start()] + f"{indent}.locals {new_locs}{newline}" + canonical[updated_reg.end():]
+            except ValueError:
+                use_high_hook = True
     else:
         hook_reg = "v0"
         lines = updated_body.splitlines(keepends=True)
@@ -265,10 +308,10 @@ def _patch_visibility(text: str, update: bool = False) -> tuple[str, bool]:
             + updated_body[method_line_end:]
         )
 
-    locals_match = LOCALS_RE.search(updated_body)
-    new_locals = int(locals_match.group("num")) if locals_match else 1
-    if max(new_locals + param_width - 1, int(hook_reg[1:])) > 15:
+    if use_high_hook:
         original_directive = LOCALS_RE.search(body) or REGISTERS_RE.search(body)
+        if original_directive is None:
+            raise ValueError("missing register directive for high-register hook")
         old_count = int(original_directive.group("num"))
         old_base = old_count if original_directive.re == LOCALS_RE else old_count - param_width
         scratch = old_base + param_width
@@ -276,13 +319,18 @@ def _patch_visibility(text: str, update: bool = False) -> tuple[str, bool]:
             raise ValueError("UNSUPPORTED_LAYOUT: high-register scratch exceeds 8-bit limits")
         lines = []
         for line in body.splitlines(keepends=True):
-            if not line.strip().startswith('.param'):
-                parts = re.split(r'("(?:\\.|[^"\\])*"|#[^\n]*)', line)
-                line = ''.join(part if i % 2 else re.sub(r'(?<![\w/$;>:])p(\d+)(?![\w/$;])', lambda m: f'v{old_base+int(m[1])}', part) for i, part in enumerate(parts))
+            trimmed = line.lstrip()
+            if not (trimmed.startswith(".param ") or trimmed.startswith(".param\n") or trimmed.startswith(".param\r") or trimmed.startswith(".end param")):
+                inst, suffix = ops._split_code_and_comment(line)
+                rewritten = ops._replace_in_code(
+                    inst,
+                    lambda code: re.sub(r'(?<![\w/$;>:])p(\d+)(?![\w/$;])', lambda m: f'v{old_base + int(m.group(1))}', code),
+                )
+                line = rewritten + suffix
             lines.append(line)
         updated_body = ''.join(lines)
         directive = LOCALS_RE.search(updated_body) or REGISTERS_RE.search(updated_body)
-        updated_body = updated_body[:directive.start()] + f"    .locals {scratch+3}{newline}" + updated_body[directive.end():]
+        updated_body = updated_body[:directive.start()] + f"    .locals {scratch + 3}{newline}" + updated_body[directive.end():]
         inj_offset = _find_injection_point(updated_body)
         hook_code = _high_hook(param_count, old_base, scratch, ':cond_kaorios_ps_null', newline)
         patched_body = updated_body[:inj_offset] + hook_code + updated_body[inj_offset:]
@@ -310,6 +358,110 @@ def _patch_visibility(text: str, update: bool = False) -> tuple[str, bool]:
     return patched, True
 
 
+def _patch_package_states(text: str) -> tuple[str, bool]:
+    matches = list(GET_PACKAGE_STATES_RE.finditer(text))
+    if not matches:
+        return text, False
+    if len(matches) != 1:
+        raise ValueError(f"ambiguous ComputerEngine.getPackageStates: found {len(matches)}")
+    end = METHOD_END_RE.search(text, matches[0].end())
+    if end is None:
+        raise ValueError("unterminated ComputerEngine.getPackageStates")
+    full_start = matches[0].start()
+    full_end = end.end()
+    body = text[full_start:full_end]
+    if PKG_STATES_HOOK in body:
+        return text, False
+    ops = _load_ops()
+    norm_body, _base, scratch, _inject_at, _saved = ops._normalize_for_scratch(body, ["obj"], 1)
+    patched_body, _ = ops._inject_before_object_returns(
+        norm_body,
+        lambda reg, indent, nl: (
+            f"{indent}move-object/16 v{scratch}, {reg}{nl}"
+            f"{indent}invoke-static/range {{v{scratch} .. v{scratch}}}, {PKG_STATES_HOOK}{nl}"
+            f"{indent}move-result-object {reg}{nl}"
+        ),
+    )
+    return text[:full_start] + patched_body + text[full_end:], True
+
+
+def _verify_package_states(text: str) -> None:
+    matches = list(GET_PACKAGE_STATES_RE.finditer(text))
+    if not matches:
+        return
+    if len(matches) != 1:
+        raise ValueError(f"ambiguous ComputerEngine.getPackageStates: found {len(matches)}")
+    end = METHOD_END_RE.search(text, matches[0].end())
+    if end is None:
+        raise ValueError("unterminated ComputerEngine.getPackageStates")
+    body = text[matches[0].start():end.end()]
+    ret_cnt = len(re.findall(r"(?m)^[ \t]*return-object\b", body))
+    hook_cnt = body.count(PKG_STATES_HOOK)
+    if ret_cnt <= 0 or hook_cnt != ret_cnt:
+        raise ValueError("ComputerEngine.getPackageStates: incomplete maybeFilterPackageStateMapForCallingUid hook coverage")
+
+
+def _patch_fake_gapps(text: str) -> tuple[str, bool]:
+    matches = list(FAKEGAPPS_METHOD_RE.finditer(text))
+    if not matches:
+        return text, False
+    if len(matches) != 1:
+        raise ValueError(f"ambiguous ComputerEngine.generatePackageInfo: found {len(matches)} definitions")
+    m = matches[0]
+    end = METHOD_END_RE.search(text, m.end())
+    if end is None:
+        raise ValueError("unterminated ComputerEngine.generatePackageInfo")
+    mods = [item for item in m.group("mods").split() if item]
+    if any(bad in mods for bad in ("abstract", "native", "static")):
+        raise ValueError(f"unsupported ComputerEngine.generatePackageInfo modifiers: {mods}")
+    if FAKEGAPPS_ORIG_METHOD_RE.search(text):
+        _verify_fake_gapps(text)
+        return text, False
+    start = m.start()
+    full_end = end.end()
+    newline = "\r\n" if "\r\n" in text[start:full_end] else "\n"
+    header = m.group("header")
+    orig_header = f".method private {FAKEGAPPS_ORIG_NAME}{FAKEGAPPS_SIG_SUFFIX}{newline}"
+    orig_method = orig_header + text[m.end():full_end]
+    wrapper = newline.join((
+        header,
+        "    .locals 1",
+        f"    invoke-direct/range {{p0 .. p4}}, {FAKEGAPPS_ORIG_CALL}",
+        "    move-result-object v0",
+        "    if-eqz v0, :cond_0",
+        f"    invoke-static {{v0, p2, p3}}, {FAKEGAPPS_HOOK}",
+        "    move-result-object v0",
+        "    :cond_0",
+        "    return-object v0",
+        ".end method",
+    )) + newline
+    patched = text[:start] + wrapper + newline + orig_method + text[full_end:]
+    _verify_fake_gapps(patched)
+    return patched, True
+
+
+def _verify_fake_gapps(text: str) -> None:
+    if not FAKEGAPPS_METHOD_RE.search(text):
+        return
+    w_matches = list(FAKEGAPPS_METHOD_RE.finditer(text))
+    if len(w_matches) != 1:
+        raise ValueError("target ComputerEngine.generatePackageInfo not found")
+    w_end = METHOD_END_RE.search(text, w_matches[0].end())
+    if w_end is None:
+        raise ValueError("unterminated ComputerEngine.generatePackageInfo")
+    wrapper_body = text[w_matches[0].start():w_end.end()]
+    if FAKEGAPPS_ORIG_CALL not in wrapper_body or FAKEGAPPS_HOOK not in wrapper_body:
+        raise ValueError("FakeGApps wrapper missing expected orig/hook call")
+    if ".locals 1" not in wrapper_body and ".registers 6" not in wrapper_body:
+        raise ValueError("FakeGApps wrapper missing .locals 1 or .registers 6")
+    orig_matches = list(FAKEGAPPS_ORIG_METHOD_RE.finditer(text))
+    if len(orig_matches) != 1:
+        raise ValueError(f"target ComputerEngine.{FAKEGAPPS_ORIG_NAME} not found")
+    orig_end = METHOD_END_RE.search(text, orig_matches[0].end())
+    if orig_end is None:
+        raise ValueError(f"unterminated ComputerEngine.{FAKEGAPPS_ORIG_NAME}")
+
+
 def _installer_patcher(text):
     if not re.search(r"(?m)^\.method[^\n]*\b(?:getInstallerPackageName|getInstallSourceInfo)\(", text):
         return None
@@ -324,17 +476,25 @@ def _installer_patcher(text):
 
 def verify(text: str) -> None:
     _verify_visibility(text)
+    _verify_package_states(text)
     installer = _installer_patcher(text)
     if installer is not None:
         installer.verify(text)
+    if FAKEGAPPS_METHOD_RE.search(text):
+        _verify_fake_gapps(text)
 
 
 def patch(text: str, update: bool = False) -> tuple[str, bool]:
     patched, changed = _patch_visibility(text, update=update)
-    installer = _installer_patcher(text)
+    patched, pkg_changed = _patch_package_states(patched)
+    changed = changed or pkg_changed
+    installer = _installer_patcher(patched)
     if installer is not None:
         patched, installer_changed = installer.patch(patched)
         changed = changed or installer_changed
+    if FAKEGAPPS_METHOD_RE.search(patched):
+        patched, fg_changed = _patch_fake_gapps(patched)
+        changed = changed or fg_changed
     verify(patched)
     return patched, changed
 

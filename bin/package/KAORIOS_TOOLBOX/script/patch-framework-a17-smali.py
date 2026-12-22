@@ -16,13 +16,12 @@ def load_verifier():
 def patch_root(smali_root: Path, update: bool = False) -> tuple[Path, bool]:
     verifier = load_verifier()
     patcher = verifier.load_framework_module('kaorios_patcher.py')
-    manifest = verifier.load_framework_module('framework_hook_manifest.py').FRAMEWORK_HOOKS
-    files = verifier.caller_files(smali_root)
+    entries = verifier.caller_entries(smali_root)
     staged = []
-    for relative, path in zip(manifest, files):
+    for _relative, fn_name, path in entries:
         original = path.read_bytes().decode('utf-8')
         status, patched, error = patcher.apply_target_patch(
-            path.name, original, {path.name: getattr(patcher, manifest[relative])}, update=update)
+            path.name, original, {path.name: getattr(patcher, fn_name)}, update=update)
         if status not in (patcher.PatchStatus.PATCHED, patcher.PatchStatus.ALREADY_PATCHED):
             raise ValueError(f'{path}: {error}')
         staged.append((path, patched, patched != original))
@@ -31,7 +30,7 @@ def patch_root(smali_root: Path, update: bool = False) -> tuple[Path, bool]:
         if changed:
             path.write_bytes(patched.encode('utf-8'))
     verifier.verify_caller(smali_root)
-    return files[0], any(changed for _, _, changed in staged)
+    return entries[0][2], any(changed for _, _, changed in staged)
 
 
 def main() -> None:

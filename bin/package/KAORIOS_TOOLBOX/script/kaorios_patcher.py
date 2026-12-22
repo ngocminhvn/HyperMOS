@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Kaorios Android 13-17 Auto-Patcher (v2.0.6.2, fail-closed).
+"""Kaorios Android 12-17 Auto-Patcher (v2.0.6.4, fail-closed).
 
-Canonical cross-version entry point for Android 13, 14, 15, 16 and 17 smali.
+Canonical cross-version entry point for Android 12, 13, 14, 15, 16 and 17 smali.
 Hook patching is selected by verified class/method layout rather than by blindly
 assuming that every OEM ROM of the same Android generation is identical.
 
 Supported targets:
 - ActivityThread.smali (process initialization hook)
-- ComputerEngine.smali (Hidden App / package visibility filter hook)
+- ComputerEngine.smali (Hidden App / package states / installer / FakeGApps hooks)
 - SystemServer.smali (initSystemServer lifecycle hook)
+- AppsFilterBase.smali (UID package visibility hook)
+- AccessibilityManagerService.smali (accessibility state & list hiding hooks)
+- AndroidKeyStoreKeyPairGeneratorSpi.smali & AndroidKeyStoreSpi.smali (software keypair & chain hooks)
+- KeyStoreSecurityLevel.smali & KeyStore2.smali (Keystore2 security-level & virtual key hooks)
+- ContentProvider$Transport.smali (settings call & query spoof hooks)
 - Instrumentation.smali (context initialization hook)
+- ApplicationPackageManager.smali (hasSystemFeature & installer provenance hooks)
 - Settings$NameValueCache.smali (developer/ADB-status entry guard)
 - Build.smali & Build$VERSION.smali (optional Android 17-only Build spoof)
 """
@@ -26,6 +32,9 @@ import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+
+_STRING_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|#[^\r\n]*')
+_END_METHOD_RE = re.compile(r'(?m)^[ \t]*\.end method[ \t\r]*(?:\r?\n|$)')
 
 
 def _unique_label(base: str, method_body: str) -> str:
@@ -58,6 +67,8 @@ def _load_sibling(filename: str, module_name: str):
 mod_at = _load_sibling("patch-activitythread-a17.py", "at_patcher")
 mod_ce = _load_sibling("patch-services-a17.py", "ce_patcher")
 mod_ss = _load_sibling("patch-systemserver-a17.py", "ss_patcher")
+mod_af = _load_sibling("patch-appsfilter-a17.py", "af_patcher")
+mod_a11y = _load_sibling("patch-accessibility-a17.py", "a11y_patcher")
 
 mod_v_fw = _load_sibling("verify-framework-a17-hooks.py", "v_fw")
 mod_v_ce = _load_sibling("verify-services-a17-hooks.py", "v_ce")
@@ -74,7 +85,225 @@ class PatchStatus:
 
 
 # ==========================================
-# CÁC HÀM PATCH KAORIOS HOOK (ANDROID 17)
+# SHARED SMALI HELPERS (SmaliOps port)
+# ==========================================
+
+def _find_comment_start(line: str) -> int:
+    in_string = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == '#':
+                return idx
+    return -1
+
+
+def _split_code_and_comment(line: str) -> tuple[str, str]:
+    pos = _find_comment_start(line)
+    return (line, "") if pos < 0 else (line[:pos], line[pos:])
+
+
+def _strip_data(line: str) -> str:
+    return _STRING_OR_COMMENT_RE.sub("", line)
+
+
+def _replace_in_code(text: str, transform) -> str:
+    parts = re.split(r'("(?:\\.|[^"\\])*"|#[^\r\n]*)', text)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = transform(parts[idx])
+    return "".join(parts)
+
+
+def _has_range_crossing_boundary(method_body: str, locals_count: int) -> bool:
+    range_re = re.compile(r'\{\s*([vp])(\d+)\s*\.\.\s*([vp])(\d+)\s*\}')
+    for line in method_body.splitlines():
+        inst = _strip_data(line)
+        if '/range' not in inst:
+            continue
+        for k1, n1, k2, n2 in range_re.findall(inst):
+            start_phys = (locals_count if k1 == 'p' else 0) + int(n1)
+            end_phys = (locals_count if k2 == 'p' else 0) + int(n2)
+            if start_phys < locals_count and end_phys >= locals_count:
+                return True
+    return False
+
+
+def _find_method_span_by_sig(content: str, method_sig: str) -> tuple[int, int, str] | None:
+    anchor = re.search(rf'(?m)^(\.method[^\r\n]*?\s+{re.escape(method_sig)}[ \t\r]*)$', content)
+    if anchor is None:
+        return None
+    end_match = _END_METHOD_RE.search(content, anchor.end())
+    if end_match is None:
+        raise ValueError(f"unterminated method: {method_sig}")
+    end_token_at = content.index(".end method", end_match.start())
+    return anchor.start(), end_token_at + len(".end method"), content[anchor.start():end_token_at]
+
+
+def _scratch_entry_offset(method_body: str, directive_end: int) -> int:
+    offset = directive_end
+    annotation_depth = 0
+    for line in method_body[directive_end:].splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith(('.annotation ', '.subannotation ')):
+            annotation_depth += 1
+        elif stripped.startswith(('.end annotation', '.end subannotation')):
+            annotation_depth -= 1
+        elif annotation_depth == 0 and stripped and not stripped.startswith((
+            '#', '.param ', '.end param', '.line ', '.local ', '.end local',
+            '.restart local', '.prologue', '.epilogue'
+        )):
+            if stripped.startswith('.'):
+                raise ValueError(f'unsupported method metadata: {stripped}')
+            return offset
+        offset += len(line)
+    raise ValueError('method stock instructions not found')
+
+
+def _parse_method_param_types(method_header: str) -> tuple[list[str], int | None]:
+    sig_prefix = method_header.split('(', 1)[0]
+    params_desc = method_header.split('(', 1)[1].split(')', 1)[0] if '(' in method_header else ''
+    modifiers = set(sig_prefix.split())
+    types: list[str] = [] if 'static' in modifiers else ['obj']
+    first_int_slot: int | None = None
+    i = 0
+    while i < len(params_desc):
+        ch = params_desc[i]
+        if ch in ('J', 'D'):
+            types.extend(('wide', 'wide_hi'))
+            i += 1
+        elif ch == 'L':
+            end = params_desc.find(';', i)
+            if end == -1:
+                raise ValueError(f"malformed descriptor in method header: {method_header}")
+            types.append('obj')
+            i = end + 1
+        elif ch == '[':
+            i += 1
+            while i < len(params_desc) and params_desc[i] == '[':
+                i += 1
+            if i < len(params_desc) and params_desc[i] == 'L':
+                end = params_desc.find(';', i)
+                if end == -1:
+                    raise ValueError(f"malformed array descriptor in method header: {method_header}")
+                i = end + 1
+            elif i < len(params_desc):
+                i += 1
+            types.append('obj')
+        else:
+            if ch == 'I' and first_int_slot is None:
+                first_int_slot = len(types)
+            types.append('int')
+            i += 1
+    return types, first_int_slot
+
+
+def _normalize_with_preserved(
+    body: str,
+    param_types: list[str],
+    extra_locals: int,
+    preserve_slots: list[int] | None = None,
+) -> tuple[str, int, int, int, dict[int, int]]:
+    preserve_slots = list(preserve_slots or [])
+    width = len(param_types)
+    directive_re = re.compile(r'(?m)^(?P<indent>[ \t]*)\.(locals|registers)[ \t]+(?P<num>\d+)(?P<tail>[ \t]*(?:\r?\n|$))')
+    directive = directive_re.search(body)
+    if directive is None:
+        raise ValueError("unsupported method: missing .locals/.registers directive")
+    count = int(directive.group('num'))
+    is_locals = directive.group(2) == 'locals'
+    base = count if is_locals else count - width
+    scratch = base + width
+    save_base = scratch + extra_locals
+    if len(preserve_slots) != len(set(preserve_slots)):
+        raise ValueError("unsupported method: duplicate preserve slot")
+    preserve_offsets: dict[int, int] = {}
+    preserve_width = 0
+    for slot in preserve_slots:
+        if not 0 <= slot < len(param_types):
+            raise ValueError(f"unsupported method: preserve slot {slot} out of bounds")
+        ptype = param_types[slot]
+        if ptype == 'wide_hi':
+            raise ValueError(f"unsupported method: preserve slot {slot} points to high half of wide parameter")
+        preserve_offsets[slot] = preserve_width
+        preserve_width += 2 if ptype == 'wide' else 1
+    total_locals = save_base + preserve_width
+    if base < 0 or total_locals > 255:
+        raise ValueError("unsupported method: register limit exceeded")
+    if extra_locals > 0 and base < 2 and total_locals + 2 > 255:
+        raise ValueError("unsupported method: register limit exceeded")
+
+    nl = "\r\n" if "\r\n" in body else "\n"
+    trailing_nl = nl if body.endswith(("\n", "\r")) else ""
+    lines = re.split(r'\r?\n', body.rstrip('\r\n'))
+    for idx, line in enumerate(lines):
+        trimmed = line.strip()
+        if trimmed.startswith('.param ') or trimmed == '.param' or trimmed.startswith('.end param'):
+            continue
+        inst, suffix = _split_code_and_comment(line)
+        rewritten = _replace_in_code(
+            inst,
+            lambda code: re.sub(r'(?<![\w/$;>:])p(\d+)(?![\w/$;])', lambda m: f"v{base + int(m.group(1))}", code),
+        )
+        lines[idx] = rewritten + suffix
+    normalized_body = nl.join(lines) + trailing_nl
+    d2 = directive_re.search(normalized_body)
+    if d2 is None:
+        raise ValueError("missing register directive")
+    indent = d2.group('indent') or "    "
+    updated_directive = f"{indent}.locals {total_locals}{nl}"
+    with_directive = normalized_body[:d2.start()] + updated_directive + normalized_body[d2.end():]
+
+    prologue_lines: list[str] = []
+    for idx, ptype in enumerate(param_types):
+        if ptype == 'wide_hi':
+            continue
+        op = "move-object/16" if ptype == 'obj' else ("move-wide/16" if ptype == 'wide' else "move/16")
+        prologue_lines.append(f"    {op} v{base + idx}, p{idx}")
+    saved: dict[int, int] = {}
+    for slot in preserve_slots:
+        ptype = param_types[slot]
+        op = "move-object/16" if ptype == 'obj' else ("move-wide/16" if ptype == 'wide' else "move/16")
+        reg = save_base + preserve_offsets[slot]
+        saved[slot] = reg
+        prologue_lines.append(f"    {op} v{reg}, p{slot}")
+    entry = _scratch_entry_offset(with_directive, d2.start() + len(updated_directive))
+    prologue = nl.join(prologue_lines) + nl
+    result_body = with_directive[:entry] + prologue + with_directive[entry:]
+    return result_body, base, scratch, entry + len(prologue), saved
+
+
+def _normalize_for_scratch(
+    body: str,
+    param_types: list[str],
+    extra_locals: int,
+) -> tuple[str, int, int, int, dict[int, int]]:
+    return _normalize_with_preserved(body, param_types, extra_locals, [])
+
+
+def _inject_before_object_returns(body: str, build_hook) -> tuple[str, int]:
+    pattern = re.compile(r'(?m)^(?P<indent>[ \t]*)return-object[ \t]+(?P<reg>[vp]\d+)[ \t]*(?:#[^\r\n]*)?[ \t\r]*$')
+    matches = list(pattern.finditer(body))
+    if not matches:
+        raise ValueError("return-object not found for post-hook injection")
+    nl = "\r\n" if "\r\n" in body else "\n"
+    new_body = body
+    for m in reversed(matches):
+        hook = build_hook(m.group('reg'), m.group('indent'), nl)
+        new_body = new_body[:m.start()] + hook + new_body[m.start():]
+    return new_body, len(matches)
+
+
+# ==========================================
+# CÁC HÀM PATCH KAORIOS HOOK (ANDROID 12-17)
 # ==========================================
 
 def patch_activity_thread(content: str, update: bool = False) -> tuple[str, bool]:
@@ -105,19 +334,25 @@ def patch_system_server(content: str, update: bool = False) -> tuple[str, bool]:
     return patched, (patched != content)
 
 
+def patch_apps_filter_base(content: str, update: bool = False) -> tuple[str, bool]:
+    if mod_af is None:
+        raise ValueError("patch-appsfilter-a17.py required for AppsFilterBase patch but unavailable")
+    return mod_af.patch(content)
+
+
+def patch_accessibility_manager_service(content: str, update: bool = False) -> tuple[str, bool]:
+    if mod_a11y is None:
+        raise ValueError("patch-accessibility-a17.py required for AccessibilityManagerService patch but unavailable")
+    return mod_a11y.patch(content)
+
+
 def _canonicalize_param_aliases(method_body: str, registers: int, param_count: int) -> str:
     """Replace v(R-P+N) aliases with pN so .registers bump doesn't corrupt them."""
     first_param_v = registers - param_count
     if first_param_v < 0 or registers + 1 > 65535:
         raise ValueError("unsupported register allocation")
-    # A range spanning the local/parameter boundary would gain a register after the bump.
-    for line in method_body.splitlines():
-        instruction = re.sub(r'"(?:\\.|[^"\\])*"|#.*', '', line)
-        if '/range' not in instruction:
-            continue
-        for start, end in re.findall(r'\{\s*v(\d+)\s*\.\.\s*([vp]\d+)\s*\}', instruction):
-            if int(start) < first_param_v and (end.startswith('p') or int(end[1:]) >= first_param_v):
-                raise ValueError('unsupported register shift: /range crosses local/parameter boundary')
+    if _has_range_crossing_boundary(method_body, first_param_v):
+        raise ValueError('unsupported register shift: /range crosses local/parameter boundary')
     # Register names inside strings/comments are data and must retain their bytes.
     parts = re.split(r'("(?:\\.|[^"\\])*"|#[^\n]*)', method_body)
     for index in range(0, len(parts), 2):
@@ -131,7 +366,7 @@ def _canonicalize_param_aliases(method_body: str, registers: int, param_count: i
 def _verify_register_encoding(method_body: str, registers: int, param_count: int) -> None:
     """Reject stock operands whose encoding is invalid after a parameter shift."""
     for line in method_body.splitlines():
-        instruction = re.sub(r'"(?:\\.|[^"\\])*"|#.*', '', line).strip()
+        instruction = _strip_data(line).strip()
         if not instruction or instruction.startswith(('.', ':')):
             continue
         opcode = instruction.split()[0]
@@ -139,8 +374,8 @@ def _verify_register_encoding(method_body: str, registers: int, param_count: int
         operands = re.sub(r'(?<![\w]):[\w$]+', '', operands)
         names = re.findall(r'\b([vp]\d+)\b', operands)
         narrow = (opcode in ('move', 'move-wide', 'move-object', 'const/4', 'array-length',
-                             'rsub-int', 'add-int/lit16', 'and-int/lit16', 'or-int/lit16',
-                             'xor-int/lit16',
+                             'rsub-int', 'add-int/lit16', 'mul-int/lit16', 'div-int/lit16',
+                             'rem-int/lit16', 'and-int/lit16', 'or-int/lit16', 'xor-int/lit16',
                              'new-array', 'instance-of', 'if-eq', 'if-ne', 'if-lt',
                              'if-ge', 'if-gt', 'if-le')
                   or opcode.startswith(('iget', 'iput', 'neg-', 'not-'))
@@ -206,9 +441,14 @@ def _remove_legacy_register_hook(body: str, pattern: re.Pattern, param_count: in
 
 
 def patch_keystore_generator(content: str, update: bool = False) -> tuple[str, bool]:
-    start = content.find("generateKeyPair()Ljava/security/KeyPair;")
-    if start == -1:
+    nl = "\r\n" if "\r\n" in content else "\n"
+    anchor = re.search(
+        r'(?m)^\.method[^\r\n]* ' + re.escape("generateKeyPair()Ljava/security/KeyPair;") + r'[ \t\r]*$',
+        content,
+    )
+    if anchor is None:
         raise ValueError("generateKeyPair() anchor method not found in KeyPairGeneratorSpi")
+    start = anchor.start()
     end = content.find('.end method', start)
     if end == -1:
         raise ValueError("unterminated generateKeyPair method in KeyPairGeneratorSpi")
@@ -222,17 +462,36 @@ def patch_keystore_generator(content: str, update: bool = False) -> tuple[str, b
             if not update:
                 raise
         hook_re = re.compile(
-            r'(?m)^[ \t]*invoke-static(?:/range)?[^\n]*KaoriosHook;->initGenerateSoftwareKeyPair[^\n]*\n'
-            r'[ \t]*move-result-object\s+[vp]\d+\n'
-            r'(?:\s*\n)*'
-            r'[ \t]*if-eqz[^\n]*\n'
-            r'[ \t]*return-object\s+[vp]\d+\n'
-            r'(?:\s*\n)*'
-            r'[ \t]*:cond_kaorios_gen_stock[^\n]*\n?'
+            r'(?m)^[ \t]*invoke-static(?:/range)?[^\r\n]*KaoriosHook;->initGenerateSoftwareKeyPair[^\r\n]*\r?\n'
+            r'[ \t]*move-result-object\s+[vp]\d+[ \t]*\r?\n'
+            r'(?:\s*\r?\n)*'
+            r'[ \t]*if-eqz[^\r\n]*\r?\n'
+            r'[ \t]*return-object\s+[vp]\d+[ \t]*\r?\n'
+            r'(?:\s*\r?\n)*'
+            r'[ \t]*:cond_kaorios_gen_stock[^\r\n]*(?:\r?\n)?'
         )
         stripped_body = _remove_legacy_register_hook(method_body, hook_re, 1)
         stripped_content = content[:start] + stripped_body + content[end:]
         return patch_keystore_generator(stripped_content, update=False)
+
+    # Strip conflicting vendor/ROM initGenerateSoftwareKeyPair hook (e.g., NTHooks) before injecting ours.
+    if "->initGenerateSoftwareKeyPair(Ljava/lang/Object;)Ljava/security/KeyPair;" in method_body:
+        vendor_gen_hook_re = re.compile(
+            r'(?m)^[ \t]*invoke-static(?:/range)?\s*\{p0(?:\s*\.\.\s*p0)?\},\s*'
+            r'L[^\s;]+;->initGenerateSoftwareKeyPair\(Ljava/lang/Object;\)Ljava/security/KeyPair;[^\r\n]*\r?\n'
+            r'(?:[ \t]*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|[ \t]*\r?\n)*'
+            r'[ \t]*move-result-object\s+[vp]\d+[ \t]*\r?\n'
+            r'(?:[ \t]*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|[ \t]*\r?\n)*'
+            r'[ \t]*if-eqz[^\r\n]*\r?\n'
+            r'(?:[ \t]*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|[ \t]*\r?\n)*'
+            r'[ \t]*return-object\s+[vp]\d+[ \t]*\r?\n'
+            r'(?:[ \t]*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|[ \t]*\r?\n)*'
+            r'[ \t]*:[\w$]+[^\r\n]*(?:\r?\n)?'
+        )
+        if len(vendor_gen_hook_re.findall(method_body)) == 1:
+            stripped_body = _remove_legacy_register_hook(method_body, vendor_gen_hook_re, 1)
+            stripped_content = content[:start] + stripped_body + content[end:]
+            return patch_keystore_generator(stripped_content, update=False)
 
     match = re.search(r'\.(registers|locals)\s+(\d+)', method_body)
     if not match:
@@ -258,23 +517,30 @@ def patch_keystore_generator(content: str, update: bool = False) -> tuple[str, b
     else:
         invoke_str = "invoke-static {p0}, Landroid/security/kaorios/KaoriosHook;->initGenerateSoftwareKeyPair(Ljava/lang/Object;)Ljava/security/KeyPair;"
 
-    inject = f"""
-    {invoke_str}
-    move-result-object {v_target}
-
-    if-eqz {v_target}, {lbl}
-    return-object {v_target}
-
-    {lbl}
-"""
-    entry = _generator_entry_offset(method_body, match.end())
-    new_body = (method_body[:match.start()] + f".{directive} {new_reg}"
-                + method_body[match.end():entry] + inject + method_body[entry:])
+    new_directive = re.search(r'\.(registers|locals)\s+(\d+)', method_body)
+    if new_directive is None:
+        raise ValueError("register directive missing after canonicalization in generateKeyPair")
+    inject = (
+        f"{nl}    {invoke_str}{nl}"
+        f"    move-result-object {v_target}{nl}{nl}"
+        f"    if-eqz {v_target}, {lbl}{nl}"
+        f"    return-object {v_target}{nl}{nl}"
+        f"    {lbl}{nl}"
+    )
+    entry = _generator_entry_offset(method_body, new_directive.end())
+    new_body = (
+        method_body[:new_directive.start()] + f".{directive} {new_reg}"
+        + method_body[new_directive.end():entry] + inject + method_body[entry:]
+    )
     return content[:start] + new_body + content[end:], True
 
 
 def _patch_certificate_chain(content: str) -> tuple[str, bool]:
-    anchor = re.search(r'(?m)^\.method[^\n]* engineGetCertificateChain\(Ljava/lang/String;\)\[Ljava/security/cert/Certificate;[ \t]*$', content)
+    nl = "\r\n" if "\r\n" in content else "\n"
+    anchor = re.search(
+        r'(?m)^\.method[^\r\n]* engineGetCertificateChain\(Ljava/lang/String;\)\[Ljava/security/cert/Certificate;[ \t\r]*$',
+        content,
+    )
     start = anchor.start() if anchor else -1
     if start == -1:
         raise ValueError("engineGetCertificateChain anchor method not found in KeyStoreSpi")
@@ -288,7 +554,7 @@ def _patch_certificate_chain(content: str) -> tuple[str, bool]:
     three_arg = ("Landroid/security/kaorios/KaoriosHook;->CertificateChainIfNeeded"
                  "(Ljava/lang/Object;Ljava/lang/String;[Ljava/security/cert/Certificate;)"
                  "[Ljava/security/cert/Certificate;")
-    debug_gap = r'(?:\s*\.(?:line|local|end local|restart local|param)[^\n]*\n|\s*\n)*\s*'
+    debug_gap = r'(?:\s*\.(?:line|local|end local|restart local|param)[^\r\n]*\r?\n|\s*\r?\n)*\s*'
 
     reg_match = re.search(r'\.(registers|locals)\s+(\d+)', method_body)
     if not reg_match:
@@ -323,8 +589,6 @@ def _patch_certificate_chain(content: str) -> tuple[str, bool]:
         array = args[-1]
         if not re.fullmatch(r'[vp]\d+', array) or physical(array) > 15:
             raise ValueError("engineGetCertificateChain: chain register exceeds non-range invoke limit")
-        # The hook must feed the populated certificate-array return; a historical
-        # hook discarded its result, so the move-result target is normalised too.
         pair = re.compile(
             re.escape(f"invoke-static {{p0, p1, {array}}}, {three_arg}")
             + debug_gap + r'move-result-object\s+(?P<result>[vp]\d+)'
@@ -346,42 +610,78 @@ def _patch_certificate_chain(content: str) -> tuple[str, bool]:
             new_body = new_body[:found.start('result')] + array + new_body[found.end('result'):]
         return content[:start] + new_body + content[end:], True
 
+    # Strip conflicting vendor/ROM CertificateChainIfNeeded hook (e.g., NTHooks) between aput-object and return-object.
+    vendor_hook_pattern = re.compile(
+        r'(?P<prefix>aput-object\s+[vp]\d+,\s*(?P<array>[vp]\d+),\s*[vp]\d+'
+        r'(?:[ \t]*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|[ \t]*\r?\n)*)'
+        r'[ \t]*invoke-static(?:/range)?\s*\{[^}]*\}\s*,\s*'
+        r'L[^\s;]+;->CertificateChainIfNeeded\([^)]*\)\[Ljava/security/cert/Certificate;'
+        r'(?:[ \t]*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|[ \t]*\r?\n)*'
+        r'[ \t]*move-result-object\s+(?P=array)[ \t]*\r?\n'
+        r'(?P<suffix>(?:[ \t]*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|[ \t]*\r?\n)*'
+        r'[ \t]*return-object\s+(?P=array))'
+    )
+    normalized_body = vendor_hook_pattern.sub(lambda m: m.group('prefix') + m.group('suffix'), method_body)
+
     # The actual A13-A17 methods have two null returns and one populated
     # certificate array return. Match the leaf insertion immediately before
     # that return; a loop's earlier aput-object is not a safe hook point.
     pattern = re.compile(
         r'(?P<aput>aput-object\s+[vp]\d+,\s*(?P<array>[vp]\d+),\s*[vp]\d+)'
-        r'(?P<gap>(?:[ \t]*\.(?:line|local|end local|restart local)[^\n]*\n|[ \t]*\n)*)'
+        r'(?P<gap>(?:[ \t]*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|[ \t]*\r?\n)*)'
         r'[ \t]*(?P<ret>return-object\s+(?P=array))'
     )
-    matches = list(pattern.finditer(method_body))
+    matches = list(pattern.finditer(normalized_body))
+    returns = re.findall(r'(?m)^[ \t]*return-object[ \t]+([vp]\d+)[ \t]*(?:#[^\r\n]*)?[ \t\r]*$', normalized_body)
+
+    # Coexist mode for custom ROM trampolines (e.g., ProjectRYU).
     if not matches:
-        raise ValueError("engineGetCertificateChain: leaf-array return not found")
-    returns = re.findall(r'\breturn-object\s+([vp]\d+)', method_body)
+        ryu_target = (
+            "Landroid/security/keystore2/AndroidKeyStoreSpi;->projectryu$stock$engineGetCertificateChain"
+            "(Ljava/lang/String;)[Ljava/security/cert/Certificate;"
+        )
+        trampoline_pattern = re.compile(
+            r'invoke-direct(?:/range)?\s*\{[^}]*\}\s*,\s*'
+            + re.escape(ryu_target)
+            + debug_gap + r'move-result-object\s+(?P<array>[vp]\d+)'
+            + debug_gap + r'(?P<ret>return-object\s+(?P=array))'
+        )
+        trampoline_matches = list(trampoline_pattern.finditer(normalized_body))
+        if len(trampoline_matches) != 1 or len(returns) != 1:
+            raise ValueError("engineGetCertificateChain: leaf-array return not found")
+        tm = trampoline_matches[0]
+        array = tm.group('array')
+        if physical(array) > 15:
+            raise ValueError("engineGetCertificateChain: chain register exceeds non-range invoke limit")
+        inject = f"invoke-static {{p0, p1, {array}}}, {three_arg}{nl}    move-result-object {array}{nl}    "
+        new_body = normalized_body[:tm.start('ret')] + inject + normalized_body[tm.start('ret'):]
+        return content[:start] + new_body + content[end:], True
+
     if len(returns) == 3 and len(matches) == 1:
         null_reg = returns[0]
         if returns != [null_reg, matches[0].group('array'), null_reg] or not re.search(
-            rf'const/4\s+{null_reg},\s*0x0\b', method_body[:matches[0].start()]
+            rf'const/4\s+{null_reg},\s*0x0\b', normalized_body[:matches[0].start()]
         ):
             raise ValueError("engineGetCertificateChain: unsupported null-return layout")
     elif len(returns) != len(matches):
         raise ValueError("engineGetCertificateChain: unsupported return layout")
 
-    new_body = method_body
+    new_body = normalized_body
     for match in reversed(matches):
         array = match.group('array')
         if physical(array) > 15:
             raise ValueError("engineGetCertificateChain: chain register exceeds non-range invoke limit")
         invoke = f"invoke-static {{p0, p1, {array}}}, {three_arg}"
-        inject = f"{invoke}\n    move-result-object {array}\n    "
+        inject = f"{invoke}{nl}    move-result-object {array}{nl}    "
         new_body = new_body[:match.start('ret')] + inject + new_body[match.start('ret'):]
     return content[:start] + new_body + content[end:], True
 
 
 def patch_keystore_spi(content: str, update: bool = False) -> tuple[str, bool]:
     content, changed = _patch_certificate_chain(content)
+    nl = "\r\n" if "\r\n" in content else "\n"
     signature = "engineGetCertificate(Ljava/lang/String;)Ljava/security/cert/Certificate;"
-    anchor = re.search(r'(?m)^\.method[^\n]* ' + re.escape(signature) + r'[ \t]*$', content)
+    anchor = re.search(r'(?m)^\.method[^\r\n]* ' + re.escape(signature) + r'[ \t\r]*$', content)
     start = anchor.start() if anchor else -1
     if start == -1:
         raise ValueError("engineGetCertificate anchor method not found in KeyStoreSpi")
@@ -398,42 +698,50 @@ def patch_keystore_spi(content: str, update: bool = False) -> tuple[str, bool]:
     locals_count = int(directive.group(2)) - (2 if directive.group(1) == 'registers' else 0)
     if locals_count < 2:
         raise ValueError("engineGetCertificate requires two existing local registers")
+    nl_after = body.find('\n', directive.end())
+    dir_end = len(body) if nl_after < 0 else nl_after + 1
+    inject_at = _scratch_entry_offset(body, dir_end)
     label = _unique_label(':kaorios_certificate_stock', body)
-    inject = f"""
-    invoke-virtual/range {{p0 .. p1}}, Landroid/security/keystore2/AndroidKeyStoreSpi;->engineGetCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;
-    move-result-object v0
-    if-eqz v0, {label}
-    array-length v1, v0
-    if-eqz v1, {label}
-    const/4 v1, 0x0
-    aget-object v0, v0, v1
-    return-object v0
-    {label}
-"""
-    body = body[:directive.end()] + inject + body[directive.end():]
+    inject = (
+        f"    invoke-virtual/range {{p0 .. p1}}, "
+        f"Landroid/security/keystore2/AndroidKeyStoreSpi;->engineGetCertificateChain"
+        f"(Ljava/lang/String;)[Ljava/security/cert/Certificate;{nl}"
+        f"    move-result-object v0{nl}"
+        f"    if-eqz v0, {label}{nl}"
+        f"    array-length v1, v0{nl}"
+        f"    if-eqz v1, {label}{nl}"
+        f"    const/4 v1, 0x0{nl}"
+        f"    aget-object v0, v0, v1{nl}"
+        f"    return-object v0{nl}"
+        f"    {label}{nl}"
+    )
+    body = body[:inject_at] + inject + body[inject_at:]
     return content[:start] + body + content[end:], True
 
 
 INSTRUMENTATION_HOOK_RE = re.compile(
     r'(?m)^[ \t]*invoke-static(?:/range)?\s*\{p\d+(?:\s*\.\.\s*p\d+)?\},\s*'
-    r'Landroid/security/kaorios/KaoriosHook;->initContext\(Landroid/content/Context;\)V[ \t]*(?:#.*)?$'
+    r'Landroid/security/kaorios/KaoriosHook;->initContext\(Landroid/content/Context;\)V[ \t]*(?:#[^\r\n]*)?[ \t\r]*$'
 )
-INSTRUMENTATION_RETURN_RE = re.compile(r'(?m)^[ \t]*return-object\s+[vp]\d+')
+INSTRUMENTATION_RETURN_RE = re.compile(r'(?m)^[ \t]*return-object[ \t]+[vp]\d+[ \t]*(?:#[^\r\n]*)?[ \t\r]*$')
+INSTRUMENTATION_ANY_RETURN_RE = re.compile(r'(?m)^([ \t]*)(return-object[ \t]+[vp]\d+[ \t]*(?:#[^\r\n]*)?[ \t\r]*)$')
 
 
 def patch_instrumentation(content: str, update: bool = False) -> tuple[str, bool]:
-    def patch_method(text: str, method_name: str, param: str) -> tuple[str, bool]:
-        start = text.find(method_name)
-        if start == -1:
+    def patch_method(text: str, method_name: str, default_param: str) -> tuple[str, bool]:
+        nl = "\r\n" if "\r\n" in text else "\n"
+        anchor = re.search(r'(?m)^\.method[^\r\n]* ' + re.escape(method_name) + r'[ \t\r]*$', text)
+        if anchor is None:
             raise ValueError(f"{method_name} anchor method not found in Instrumentation")
+        start = anchor.start()
         end = text.find('.end method', start)
         if end == -1:
             raise ValueError(f"unterminated {method_name} method in Instrumentation")
 
         method_body = text[start:end]
-        header = text[text.rfind('.method', 0, start):start]
-        if "Class;" in method_name and re.search(r'\bstatic\b', header):
-            param = "p1"
+        header = method_body.splitlines()[0]
+        param = "p1" if ("Class;" in method_name and re.search(r'\bstatic\b', header)) else default_param
+
         if INSTRUMENTATION_HOOK_RE.search(method_body):
             try:
                 returns = list(INSTRUMENTATION_RETURN_RE.finditer(method_body))
@@ -453,7 +761,7 @@ def patch_instrumentation(content: str, update: bool = False) -> tuple[str, bool
             patched, _ = patch_method(clean_text, method_name, param)
             return patched, True
 
-        matches = list(re.finditer(r'(return-object\s+[vp]\d+\s*)', method_body))
+        matches = list(INSTRUMENTATION_ANY_RETURN_RE.finditer(method_body))
         if not matches:
             raise ValueError(f"return-object not found in {method_name}")
 
@@ -474,11 +782,10 @@ def patch_instrumentation(content: str, update: bool = False) -> tuple[str, bool
         else:
             invoke_str = f"invoke-static {{{param}}}, Landroid/security/kaorios/KaoriosHook;->initContext(Landroid/content/Context;)V"
 
-        # Patch every return path, not just the last one.
-        # Work backwards so offsets stay valid.
         new_body = method_body
         for m in reversed(matches):
-            inject = f"{invoke_str}\n\n    {m.group(1)}"
+            indent, ret_line = m.group(1), m.group(2)
+            inject = f"{indent}{invoke_str}{nl}{nl}{indent}{ret_line}"
             new_body = new_body[:m.start()] + inject + new_body[m.end():]
         return text[:start] + new_body + text[end:], True
 
@@ -487,36 +794,94 @@ def patch_instrumentation(content: str, update: bool = False) -> tuple[str, bool
     return content, (c1 or c2)
 
 
+APM_INSTALLER_PKG_SIG = "getInstallerPackageName(Ljava/lang/String;)Ljava/lang/String;"
+APM_INSTALLER_PKG_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->"
+    "maybeSpoofInstallerPackageName(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+)
+APM_INSTALL_SOURCE_INFO_SIG = "getInstallSourceInfo(Ljava/lang/String;)Landroid/content/pm/InstallSourceInfo;"
+APM_INSTALL_SOURCE_INFO_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->"
+    "maybeSpoofInstallSourceInfo(Ljava/lang/Object;Ljava/lang/String;Landroid/content/pm/InstallSourceInfo;)"
+    "Landroid/content/pm/InstallSourceInfo;"
+)
+
+
+def _patch_app_pkg_installer_methods(content: str) -> tuple[str, bool]:
+    text = content
+    changed = False
+
+    span = _find_method_span_by_sig(text, APM_INSTALLER_PKG_SIG)
+    if span is not None and APM_INSTALLER_PKG_HOOK not in span[2]:
+        start, end, body = span
+        norm_body, _base, s, _inject_at, saved = _normalize_with_preserved(body, ["obj", "obj"], 2, [1])
+        pkg_reg = saved[1]
+        patched_body, _ = _inject_before_object_returns(
+            norm_body,
+            lambda reg, indent, nl: (
+                f"{indent}move-object/16 v{s}, v{pkg_reg}{nl}"
+                f"{indent}move-object/16 v{s + 1}, {reg}{nl}"
+                f"{indent}invoke-static/range {{v{s} .. v{s + 1}}}, {APM_INSTALLER_PKG_HOOK}{nl}"
+                f"{indent}move-result-object {reg}{nl}"
+            ),
+        )
+        text = text[:start] + patched_body + text[end - len(".end method"):]
+        changed = True
+
+    span = _find_method_span_by_sig(text, APM_INSTALL_SOURCE_INFO_SIG)
+    if span is not None and APM_INSTALL_SOURCE_INFO_HOOK not in span[2]:
+        start, end, body = span
+        norm_body, _base, s, _inject_at, saved = _normalize_with_preserved(body, ["obj", "obj"], 3, [0, 1])
+        self_reg = saved[0]
+        pkg_reg = saved[1]
+        patched_body, _ = _inject_before_object_returns(
+            norm_body,
+            lambda reg, indent, nl: (
+                f"{indent}move-object/16 v{s}, v{self_reg}{nl}"
+                f"{indent}move-object/16 v{s + 1}, v{pkg_reg}{nl}"
+                f"{indent}move-object/16 v{s + 2}, {reg}{nl}"
+                f"{indent}invoke-static/range {{v{s} .. v{s + 2}}}, {APM_INSTALL_SOURCE_INFO_HOOK}{nl}"
+                f"{indent}move-result-object {reg}{nl}"
+            ),
+        )
+        text = text[:start] + patched_body + text[end - len(".end method"):]
+        changed = True
+
+    return text, changed
+
+
 def patch_app_pkg_manager(content: str, update: bool = False) -> tuple[str, bool]:
-    pattern = r'(\.method[^\n]*?hasSystemFeature\(Ljava/lang/String;I\)Z.*?\.end method)'
-    match = re.search(pattern, content, flags=re.DOTALL)
+    nl = "\r\n" if "\r\n" in content else "\n"
+    pattern = r'(\.method[^\r\n]*?hasSystemFeature\(Ljava/lang/String;I\)Z.*?^[ \t]*\.end method[ \t\r]*)'
+    match = re.search(pattern, content, flags=re.DOTALL | re.MULTILINE)
     if not match:
         raise ValueError("hasSystemFeature(Ljava/lang/String;I)Z method not found in ApplicationPackageManager")
 
     method_body = match.group(1)
     if "KaoriosHook;->hasSystemFeature" in method_body:
         try:
-            verify_target_content('ApplicationPackageManager.smali', content)
-            return content, False
+            upgraded, extra_changed = _patch_app_pkg_installer_methods(content)
+            verify_target_content('ApplicationPackageManager.smali', upgraded)
+            return upgraded, extra_changed
         except ValueError:
             if not update:
                 raise
         hook_re = re.compile(
-            r'(?m)^[ \t]*invoke-static(?:/range)?[^\n]*KaoriosHook;->hasSystemFeature[^\n]*\n'
-            r'[ \t]*move-result-object\s+[vp]\d+\n'
-            r'(?:\s*\n)*'
-            r'[ \t]*if-eqz[^\n]*\n'
-            r'[ \t]*invoke-virtual(?:/range)?[^\n]*Boolean;->booleanValue\(\)Z\n'
-            r'[ \t]*move-result\s+[vp]\d+\n'
-            r'[ \t]*return\s+[vp]\d+\n'
-            r'(?:\s*\n)*'
-            r'[ \t]*:cond_kaorios_feature_stock[^\n]*\n?'
+            r'(?m)^[ \t]*invoke-static(?:/range)?[^\r\n]*KaoriosHook;->hasSystemFeature[^\r\n]*\r?\n'
+            r'[ \t]*move-result-object\s+[vp]\d+[ \t]*\r?\n'
+            r'(?:\s*\r?\n)*'
+            r'[ \t]*if-eqz[^\r\n]*\r?\n'
+            r'[ \t]*invoke-virtual(?:/range)?[^\r\n]*Boolean;->booleanValue\(\)Z[ \t]*\r?\n'
+            r'[ \t]*move-result\s+[vp]\d+[ \t]*\r?\n'
+            r'[ \t]*return\s+[vp]\d+[ \t]*\r?\n'
+            r'(?:\s*\r?\n)*'
+            r'[ \t]*:cond_kaorios_feature_stock[^\r\n]*(?:\r?\n)?'
         )
         stripped_body = _remove_legacy_register_hook(method_body, hook_re, 3)
         stripped_content = content[:match.start()] + stripped_body + content[match.end():]
         return patch_app_pkg_manager(stripped_content, update=False)
 
-    reg_match = re.search(r'\.(registers|locals)\s+(\d+)([^\n]*)', method_body)
+    reg_match = re.search(r'\.(registers|locals)\s+(\d+)([^\r\n]*)', method_body)
     if not reg_match:
         raise ValueError(".registers or .locals directive not found in hasSystemFeature")
 
@@ -525,23 +890,28 @@ def patch_app_pkg_manager(content: str, update: bool = False) -> tuple[str, bool
     new_count = old_count + 1
 
     if directive == "locals":
-        # .locals N: locals are v0..v{N-1}; new slot is v{N} (= v{old_count})
         scratch = f"v{old_count}"
         method_body = _canonicalize_param_aliases(method_body, old_count + 3, 3)
         scratch_num = old_count
-        p1_num = old_count + 1 + 1 # p0=v{old_count+1}, p1=v{old_count+2}, p2=v{old_count+3}
-        p2_num = old_count + 1 + 2
+        p1_num = old_count + 2
+        p2_num = old_count + 3
     else:
-        # .registers N: total = locals + params; params for instance method with (String;I) = p0,p1,p2 = 3
-        # locals = N - 3; new scratch local after bump = v{N - 3} (was v{N-4} before bump)
         param_count = 3  # p0=this, p1=String, p2=int
         method_body = _canonicalize_param_aliases(method_body, old_count, param_count)
-        scratch = f"v{new_count - param_count - 1}"
         scratch_num = new_count - param_count - 1
+        scratch = f"v{scratch_num}"
         p1_num = new_count - param_count + 1
         p2_num = new_count - param_count + 2
 
-    new_directive = f".{directive} {new_count}{reg_match.group(3)}"
+    if not 0 <= scratch_num <= 255:
+        raise ValueError(f"ApplicationPackageManager: scratch register v{scratch_num} exceeds 8-bit encoding limit")
+    if p1_num > 65535 or p2_num > 65535:
+        raise ValueError("ApplicationPackageManager: parameter registers exceed 16-bit encoding limit")
+
+    updated_reg_match = re.search(r'\.(registers|locals)\s+(\d+)([^\r\n]*)', method_body)
+    if not updated_reg_match:
+        raise ValueError(".registers or .locals directive missing after canonicalization in hasSystemFeature")
+    new_directive = f".{directive} {new_count}{updated_reg_match.group(3)}"
     lbl = _unique_label(":cond_kaorios_feature_stock", method_body)
 
     if p1_num > 15 or p2_num > 15:
@@ -554,28 +924,32 @@ def patch_app_pkg_manager(content: str, update: bool = False) -> tuple[str, bool
     else:
         invoke_virtual_str = f"invoke-virtual {{{scratch}}}, Ljava/lang/Boolean;->booleanValue()Z"
 
-    inject = f"""
-    {invoke_static_str}
-    move-result-object {scratch}
-
-    if-eqz {scratch}, {lbl}
-    {invoke_virtual_str}
-    move-result {scratch}
-    return {scratch}
-
-    {lbl}"""
-    new_method = (
-        method_body[:reg_match.start()]
-        + new_directive
-        + inject
-        + method_body[reg_match.end():]
+    with_directive = method_body[:updated_reg_match.start()] + new_directive + method_body[updated_reg_match.end():]
+    dir_end = updated_reg_match.start() + len(new_directive)
+    nl_after_dir = with_directive.find('\n', dir_end)
+    line_end_after_dir = len(with_directive) if nl_after_dir < 0 else nl_after_dir + 1
+    inject_at = _scratch_entry_offset(with_directive, line_end_after_dir)
+    inject = (
+        f"    {invoke_static_str}{nl}"
+        f"    move-result-object {scratch}{nl}{nl}"
+        f"    if-eqz {scratch}, {lbl}{nl}"
+        f"    {invoke_virtual_str}{nl}"
+        f"    move-result {scratch}{nl}"
+        f"    return {scratch}{nl}{nl}"
+        f"    {lbl}{nl}"
     )
-    return content[:match.start()] + new_method + content[match.end():], True
+    new_method = with_directive[:inject_at] + inject + with_directive[inject_at:]
+    updated_content = content[:match.start()] + new_method + content[match.end():]
+    final_content, _ = _patch_app_pkg_installer_methods(updated_content)
+    verify_target_content('ApplicationPackageManager.smali', final_content)
+    return final_content, True
 
 
 NAME_VALUE_METHOD = 'getStringForUser(Landroid/content/ContentResolver;Ljava/lang/String;I)Ljava/lang/String;'
 NAME_VALUE_HOOK = ('Landroid/security/kaorios/KaoriosHook;->shouldHideDevStatusFromNameValueCache'
                    '(Landroid/content/ContentResolver;Ljava/lang/String;I)Ljava/lang/String;')
+NAME_VALUE_LEGACY_BOOL = ('Landroid/security/kaorios/KaoriosHook;->shouldHideDevStatusFromNameValueCache'
+                          '(Landroid/content/ContentResolver;Ljava/lang/String;I)Z')
 
 
 def _name_value_entry(content: str) -> tuple[str, re.Match, int, int]:
@@ -600,14 +974,354 @@ def patch_name_value_cache(content: str, update: bool = False) -> tuple[str, boo
         # Partial or foreign hooks are never removed speculatively, even on update.
         verify_target_content('Settings$NameValueCache.smali', content)
         return content, False
+    nl = "\r\n" if "\r\n" in content else "\n"
     label = _unique_label(':cond_kaorios_settings_stock', body)
-    inject = (f'\n    invoke-static/range {{p1 .. p3}}, {NAME_VALUE_HOOK}\n'
-              f'    move-result-object v0\n'
-              f'    if-eqz v0, {label}\n'
-              f'    return-object v0\n\n'
-              f'    {label}\n')
+    inject = (f'{nl}    invoke-static/range {{p1 .. p3}}, {NAME_VALUE_HOOK}{nl}'
+              f'    move-result-object v0{nl}'
+              f'    if-eqz v0, {label}{nl}'
+              f'    return-object v0{nl}{nl}'
+              f'    {label}{nl}')
     patched = body[:entry] + inject + body[entry:]
     return content.replace(body, patched, 1), True
+
+
+# ==========================================
+# NEW v2.0.6.4 FRAMEWORK HOOKS
+# ==========================================
+
+KSL_CLASS_DESC = "Landroid/security/KeyStoreSecurityLevel;"
+KSL_MAYBE_GEN_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->maybeGenerateKey("
+    "Landroid/security/KeyStoreSecurityLevel;"
+    "Landroid/system/keystore2/KeyDescriptor;"
+    "Landroid/system/keystore2/KeyDescriptor;"
+    "Ljava/util/Collection;I[BI)Landroid/system/keystore2/KeyMetadata;"
+)
+KSL_POST_GEN_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->postGenerateKey("
+    "Landroid/system/keystore2/KeyDescriptor;"
+    "Landroid/system/keystore2/KeyMetadata;)Landroid/system/keystore2/KeyMetadata;"
+)
+KSL_INIT_SIG = "<init>(Landroid/system/keystore2/IKeystoreSecurityLevel;)V"
+KSL_GEN_SIG = (
+    "generateKey(Landroid/system/keystore2/KeyDescriptor;"
+    "Landroid/system/keystore2/KeyDescriptor;"
+    "Ljava/util/Collection;I[B)Landroid/system/keystore2/KeyMetadata;"
+)
+
+
+def patch_keystore_security_level(content: str, update: bool = False) -> tuple[str, bool]:
+    text = content
+    changed = False
+    nl = "\r\n" if "\r\n" in text else "\n"
+
+    if "mSecurityLevelInt:I" not in text:
+        field_decl = f".field private mSecurityLevelInt:I{nl}"
+        m_pos = re.search(r'(?m)^(?:# (?:direct|virtual|instance) methods|\.method\b)', text)
+        insert_at = m_pos.start() if m_pos else len(text)
+        text = text[:insert_at] + field_decl + nl + text[insert_at:]
+        changed = True
+
+    init_span = _find_method_span_by_sig(text, KSL_INIT_SIG)
+    if init_span is None:
+        raise ValueError("KeyStoreSecurityLevel.<init> anchor method not found")
+    init_start, init_end, ibody = init_span
+    if f"{KSL_CLASS_DESC}->mSecurityLevelInt:I" not in ibody:
+        dmatch = re.search(r'(?m)^([ \t]*)\.(locals|registers)[ \t]+(\d+)([^\r\n]*)', ibody)
+        if dmatch is None:
+            raise ValueError("KeyStoreSecurityLevel.<init>: register directive not found")
+        cnt = int(dmatch.group(3))
+        base = cnt if dmatch.group(2) == "locals" else cnt - 2
+        ret_re = re.compile(r'(?m)^(?P<indent>[ \t]*)return-void\b[ \t]*(?:#[^\r\n]*)?[ \t\r]*$')
+        if base < 2:
+            norm_body, norm_base, norm_scratch, _inj, _saved = _normalize_for_scratch(ibody, ["obj", "obj"], 2)
+            rets = list(ret_re.finditer(norm_body))
+            if not rets:
+                raise ValueError("KeyStoreSecurityLevel.<init>: return-void not found")
+            ibody = norm_body
+            for ret_m in reversed(rets):
+                ind = ret_m.group('indent')
+                setup = (
+                    f"{ind}const/4 v{norm_scratch}, 0x1{nl}"
+                    f"{ind}iput v{norm_scratch}, v{norm_base}, {KSL_CLASS_DESC}->mSecurityLevelInt:I{nl}"
+                )
+                ibody = ibody[:ret_m.start()] + setup + ibody[ret_m.start():]
+        else:
+            rets = list(ret_re.finditer(ibody))
+            if not rets:
+                raise ValueError("KeyStoreSecurityLevel.<init>: return-void not found")
+            for ret_m in reversed(rets):
+                ind = ret_m.group('indent')
+                setup = (
+                    f"{ind}const/4 v0, 0x1{nl}"
+                    f"{ind}move-object/16 v1, p0{nl}"
+                    f"{ind}iput v0, v1, {KSL_CLASS_DESC}->mSecurityLevelInt:I{nl}"
+                )
+                ibody = ibody[:ret_m.start()] + setup + ibody[ret_m.start():]
+        text = text[:init_start] + ibody + text[init_end - len(".end method"):]
+        changed = True
+
+    if _find_method_span_by_sig(text, "setSecurityLevelInt(I)V") is None:
+        setter = (
+            f"{nl}.method public setSecurityLevelInt(I)V{nl}"
+            f"    .locals 0{nl}{nl}"
+            f"    iput p1, p0, {KSL_CLASS_DESC}->mSecurityLevelInt:I{nl}"
+            f"    return-void{nl}"
+            f".end method{nl}"
+        )
+        text = text.rstrip() + nl + setter
+        changed = True
+
+    gen_span = _find_method_span_by_sig(text, KSL_GEN_SIG)
+    if gen_span is None:
+        raise ValueError("generateKey anchor method not found in KeyStoreSecurityLevel")
+    gen_start, gen_end, gen_body = gen_span
+    if KSL_MAYBE_GEN_HOOK not in gen_body:
+        norm_body, base, scratch, inject_at, saved = _normalize_with_preserved(
+            gen_body,
+            ["obj", "obj", "obj", "obj", "int", "obj"],
+            7,
+            [1],
+        )
+        lbl = _unique_label(":cond_kaorios_ksl_gen_stock", norm_body)
+        if base == 0:
+            read_sec_level = f"    iget v{scratch + 6}, v0, {KSL_CLASS_DESC}->mSecurityLevelInt:I{nl}"
+        else:
+            read_sec_level = (
+                f"    move-object/16 v0, v{base}{nl}"
+                f"    iget v0, v0, {KSL_CLASS_DESC}->mSecurityLevelInt:I{nl}"
+                f"    move/16 v{scratch + 6}, v0{nl}"
+            )
+        pre_block = (
+            f"    move-object/16 v{scratch}, v{base}{nl}"
+            f"    move-object/16 v{scratch + 1}, v{base + 1}{nl}"
+            f"    move-object/16 v{scratch + 2}, v{base + 2}{nl}"
+            f"    move-object/16 v{scratch + 3}, v{base + 3}{nl}"
+            f"    move/16 v{scratch + 4}, v{base + 4}{nl}"
+            f"    move-object/16 v{scratch + 5}, v{base + 5}{nl}"
+            f"{read_sec_level}"
+            f"    invoke-static/range {{v{scratch} .. v{scratch + 6}}}, {KSL_MAYBE_GEN_HOOK}{nl}"
+            f"    move-result-object v{scratch}{nl}"
+            f"    if-eqz v{scratch}, {lbl}{nl}"
+            f"    return-object v{scratch}{nl}"
+            f"    {lbl}{nl}"
+        )
+        descriptor_reg = saved[1]
+        stock_part, _ = _inject_before_object_returns(
+            norm_body[inject_at:],
+            lambda reg, indent, line_nl: (
+                f"{indent}move-object/16 v{scratch}, v{descriptor_reg}{line_nl}"
+                f"{indent}move-object/16 v{scratch + 1}, {reg}{line_nl}"
+                f"{indent}invoke-static/range {{v{scratch} .. v{scratch + 1}}}, {KSL_POST_GEN_HOOK}{line_nl}"
+                f"{indent}move-result-object {reg}{line_nl}"
+            ),
+        )
+        new_body = norm_body[:inject_at] + pre_block + stock_part
+        text = text[:gen_start] + new_body + text[gen_end - len(".end method"):]
+        changed = True
+
+    verify_target_content("KeyStoreSecurityLevel.smali", text)
+    return text, changed
+
+
+KS2_PRE_GET_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->preGetKeyEntry("
+    "Landroid/system/keystore2/KeyDescriptor;)Landroid/system/keystore2/KeyEntryResponse;"
+)
+KS2_POST_GET_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->postGetKeyEntry("
+    "Landroid/system/keystore2/KeyDescriptor;"
+    "Landroid/system/keystore2/KeyEntryResponse;)Landroid/system/keystore2/KeyEntryResponse;"
+)
+KS2_DELETE_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->deleteKeyIfVirtual("
+    "Landroid/system/keystore2/KeyDescriptor;)Z"
+)
+KS2_GET_SIG = "getKeyEntry(Landroid/system/keystore2/KeyDescriptor;)Landroid/system/keystore2/KeyEntryResponse;"
+KS2_DEL_SIG = "deleteKey(Landroid/system/keystore2/KeyDescriptor;)V"
+KS2_GET_SEC_LEVEL_SIG = "getSecurityLevel(I)Landroid/security/KeyStoreSecurityLevel;"
+KS2_KSL_INIT_SIG = f"{KSL_CLASS_DESC}-><init>"
+KS2_LAMBDA_RE = re.compile(
+    r'(?ms)^(\.method[^\r\n]*(?:lambda\$getSecurityLevel|getSecurityLevel\$lambda)[^\r\n]*\)Landroid/security/KeyStoreSecurityLevel;[ \t\r]*\r?\n.*?^[ \t]*\.end method[ \t\r]*)'
+)
+
+
+def patch_keystore2(content: str, update: bool = False) -> tuple[str, bool]:
+    text = content
+    changed = False
+    nl = "\r\n" if "\r\n" in text else "\n"
+
+    get_span = _find_method_span_by_sig(text, KS2_GET_SIG)
+    if get_span is None:
+        raise ValueError("getKeyEntry anchor method not found in KeyStore2")
+    get_start, get_end, get_body = get_span
+    if KS2_PRE_GET_HOOK not in get_body:
+        norm_body, base, scratch, inject_at, saved = _normalize_with_preserved(get_body, ["obj", "obj"], 2, [1])
+        lbl = _unique_label(":cond_kaorios_ks2_get_stock", norm_body)
+        pre_block = (
+            f"    move-object/16 v{scratch}, v{base + 1}{nl}"
+            f"    invoke-static/range {{v{scratch} .. v{scratch}}}, {KS2_PRE_GET_HOOK}{nl}"
+            f"    move-result-object v{scratch}{nl}"
+            f"    if-eqz v{scratch}, {lbl}{nl}"
+            f"    return-object v{scratch}{nl}"
+            f"    {lbl}{nl}"
+        )
+        desc_reg = saved[1]
+        stock_part, _ = _inject_before_object_returns(
+            norm_body[inject_at:],
+            lambda reg, indent, line_nl: (
+                f"{indent}move-object/16 v{scratch}, v{desc_reg}{line_nl}"
+                f"{indent}move-object/16 v{scratch + 1}, {reg}{line_nl}"
+                f"{indent}invoke-static/range {{v{scratch} .. v{scratch + 1}}}, {KS2_POST_GET_HOOK}{line_nl}"
+                f"{indent}move-result-object {reg}{line_nl}"
+            ),
+        )
+        text = text[:get_start] + norm_body[:inject_at] + pre_block + stock_part + text[get_end - len(".end method"):]
+        changed = True
+
+    del_span = _find_method_span_by_sig(text, KS2_DEL_SIG)
+    if del_span is not None and KS2_DELETE_HOOK not in del_span[2]:
+        del_start, del_end, del_body = del_span
+        norm_body, base, dscratch, inject_at, _saved = _normalize_for_scratch(del_body, ["obj", "obj"], 1)
+        dlbl = _unique_label(":cond_kaorios_ks2_del_stock", norm_body)
+        dblock = (
+            f"    move-object/16 v{dscratch}, v{base + 1}{nl}"
+            f"    invoke-static/range {{v{dscratch} .. v{dscratch}}}, {KS2_DELETE_HOOK}{nl}"
+            f"    move-result v{dscratch}{nl}"
+            f"    if-eqz v{dscratch}, {dlbl}{nl}"
+            f"    return-void{nl}"
+            f"    {dlbl}{nl}"
+        )
+        text = text[:del_start] + norm_body[:inject_at] + dblock + norm_body[inject_at:] + text[del_end - len(".end method"):]
+        changed = True
+
+    sec_level_span = None
+    lam_match = KS2_LAMBDA_RE.search(text)
+    if lam_match is not None:
+        end_tok = re.sub(r'[ \t]*\.end method[ \t\r]*$', '', lam_match.group(1))
+        sec_level_span = (lam_match.start(), lam_match.end(), end_tok)
+    else:
+        direct_span = _find_method_span_by_sig(text, KS2_GET_SEC_LEVEL_SIG)
+        if direct_span is not None and "KeyStoreSecurityLevel;-><init>" in direct_span[2]:
+            sec_level_span = direct_span
+
+    if sec_level_span is not None:
+        l_start, l_end, lbody = sec_level_span
+        header_line = lbody.splitlines()[0]
+        ptypes, sec_slot = _parse_method_param_types(header_line)
+        if (
+            sec_slot is not None
+            and "invoke-direct" in lbody
+            and "KeyStoreSecurityLevel;-><init>" in lbody
+            and "setSecurityLevelInt(I)V" not in lbody
+        ):
+            norm_body, _base, lscratch, _inj, saved = _normalize_with_preserved(lbody, ptypes, 2, [sec_slot])
+            sec_reg = saved[sec_slot]
+            state = {"idx": 0, "used": norm_body}
+
+            def _build_ksl_set(reg: str, indent: str, line_nl: str) -> str:
+                idx = state["idx"]
+                state["idx"] = idx + 1
+                base_lbl = ":cond_kaorios_ksl_null" if idx == 0 else f":cond_kaorios_ksl_null_{idx}"
+                null_lbl = _unique_label(base_lbl, state["used"])
+                state["used"] += f"{line_nl}    {null_lbl}"
+                return (
+                    f"{indent}move-object/16 v{lscratch}, {reg}{line_nl}"
+                    f"{indent}if-eqz v{lscratch}, {null_lbl}{line_nl}"
+                    f"{indent}move/16 v{lscratch + 1}, v{sec_reg}{line_nl}"
+                    f"{indent}invoke-virtual/range {{v{lscratch} .. v{lscratch + 1}}}, {KSL_CLASS_DESC}->setSecurityLevelInt(I)V{line_nl}"
+                    f"{indent}{null_lbl}{line_nl}"
+                )
+
+            patched_l, _ = _inject_before_object_returns(norm_body, _build_ksl_set)
+            text = text[:l_start] + patched_l + ".end method" + text[l_end:]
+            changed = True
+
+    verify_target_content("KeyStore2.smali", text)
+    return text, changed
+
+
+CPT_CALL_SIGS = (
+    "call(Landroid/content/AttributionSource;Ljava/lang/String;"
+    "Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;)Landroid/os/Bundle;",
+    "call(Ljava/lang/String;Ljava/lang/String;"
+    "Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;)Landroid/os/Bundle;",
+)
+CPT_QUERY_SIGS = (
+    "query(Landroid/content/AttributionSource;Landroid/net/Uri;"
+    "[Ljava/lang/String;Landroid/os/Bundle;Landroid/os/ICancellationSignal;)"
+    "Landroid/database/Cursor;",
+    "query(Ljava/lang/String;Landroid/net/Uri;"
+    "[Ljava/lang/String;Landroid/os/Bundle;Landroid/os/ICancellationSignal;)"
+    "Landroid/database/Cursor;",
+)
+CPT_CALL_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->maybeSpoofSettingsCall("
+    "Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+    "Landroid/os/Bundle;)Landroid/os/Bundle;"
+)
+CPT_QUERY_HOOK = (
+    "Landroid/security/kaorios/KaoriosHook;->maybeSpoofSettingsQuery("
+    "Ljava/lang/Object;Landroid/net/Uri;Landroid/database/Cursor;)Landroid/database/Cursor;"
+)
+
+
+def patch_content_provider_transport(content: str, update: bool = False) -> tuple[str, bool]:
+    text = content
+    changed = False
+
+    call_span = None
+    for sig in CPT_CALL_SIGS:
+        call_span = _find_method_span_by_sig(text, sig)
+        if call_span is not None:
+            break
+    if call_span is None:
+        raise ValueError("call anchor method not found in ContentProvider$Transport")
+    if CPT_CALL_HOOK not in call_span[2]:
+        c_start, c_end, c_body = call_span
+        norm_body, _base, s, _inj, saved = _normalize_with_preserved(
+            c_body, ["obj", "obj", "obj", "obj", "obj", "obj"], 5, [1, 2, 3, 4]
+        )
+        patched_c, _ = _inject_before_object_returns(
+            norm_body,
+            lambda reg, indent, nl: (
+                f"{indent}move-object/16 v{s}, v{saved[1]}{nl}"
+                f"{indent}move-object/16 v{s + 1}, v{saved[2]}{nl}"
+                f"{indent}move-object/16 v{s + 2}, v{saved[3]}{nl}"
+                f"{indent}move-object/16 v{s + 3}, v{saved[4]}{nl}"
+                f"{indent}move-object/16 v{s + 4}, {reg}{nl}"
+                f"{indent}invoke-static/range {{v{s} .. v{s + 4}}}, {CPT_CALL_HOOK}{nl}"
+                f"{indent}move-result-object {reg}{nl}"
+            ),
+        )
+        text = text[:c_start] + patched_c + text[c_end - len(".end method"):]
+        changed = True
+
+    query_span = None
+    for sig in CPT_QUERY_SIGS:
+        query_span = _find_method_span_by_sig(text, sig)
+        if query_span is not None:
+            break
+    if query_span is not None and CPT_QUERY_HOOK not in query_span[2]:
+        q_start, q_end, q_body = query_span
+        norm_body, _base, s, _inj, saved = _normalize_with_preserved(
+            q_body, ["obj", "obj", "obj", "obj", "obj", "obj"], 3, [1, 2]
+        )
+        patched_q, _ = _inject_before_object_returns(
+            norm_body,
+            lambda reg, indent, nl: (
+                f"{indent}move-object/16 v{s}, v{saved[1]}{nl}"
+                f"{indent}move-object/16 v{s + 1}, v{saved[2]}{nl}"
+                f"{indent}move-object/16 v{s + 2}, {reg}{nl}"
+                f"{indent}invoke-static/range {{v{s} .. v{s + 2}}}, {CPT_QUERY_HOOK}{nl}"
+                f"{indent}move-result-object {reg}{nl}"
+            ),
+        )
+        text = text[:q_start] + patched_q + text[q_end - len(".end method"):]
+        changed = True
+
+    verify_target_content("ContentProvider$Transport.smali", text)
+    return text, changed
 
 
 def patch_build(content: str, update: bool = False) -> tuple[str, bool]:
@@ -681,6 +1395,73 @@ def _extract_method_body(content: str, method_anchor: str, label: str) -> str:
     return content[start:end]
 
 
+def _has_only_preamble_before(prefix: str) -> bool:
+    annotation_depth = 0
+    for line in re.split(r'\r?\n', prefix):
+        t = line.strip()
+        if annotation_depth > 0:
+            if t.startswith(('.annotation ', '.subannotation ')) or t in ('.annotation', '.subannotation'):
+                annotation_depth += 1
+            elif t.startswith(('.end annotation', '.end subannotation')):
+                annotation_depth -= 1
+            continue
+        if not t or t.startswith('#'):
+            continue
+        if t.startswith(('.annotation ', '.subannotation ')) or t in ('.annotation', '.subannotation'):
+            annotation_depth += 1
+        elif t.startswith((
+            '.method ', '.registers ', '.locals ', '.param ', '.end param',
+            '.line ', '.local ', '.end local', '.restart local', '.prologue', '.epilogue'
+        )) or t == '.param':
+            continue
+        else:
+            return False
+    return annotation_depth == 0
+
+
+def _verify_cpt_hooked_returns(
+    method_body: str,
+    method_name: str,
+    hook_desc: str,
+    extra_locals: int,
+    preserved_count: int,
+) -> None:
+    directive = re.search(r'(?m)^[ \t]*\.(locals|registers)[ \t]+(\d+)[ \t\r]*$', method_body)
+    if directive is None:
+        raise ValueError(f"ContentProvider$Transport: {method_name} missing register directive")
+    declared = int(directive.group(2))
+    total_locals = declared - (6 if directive.group(1) == "registers" else 0)
+    scratch = total_locals - extra_locals - preserved_count
+    if scratch < 6 or total_locals > 255:
+        raise ValueError(f"ContentProvider$Transport: {method_name} invalid hook register frame")
+    ret_re = re.compile(r'(?m)^[ \t]*return-object[ \t]+([vp]\d+)[ \t]*(?:#[^\r\n]*)?[ \t\r]*$')
+    returns = list(ret_re.finditer(method_body))
+    chooks = method_body.count(hook_desc)
+    if not returns or chooks != len(returns):
+        raise ValueError(f"ContentProvider$Transport: incomplete {method_name} hook coverage ({chooks}/{len(returns)})")
+    gap = r'(?:\r?\n[ \t]*(?:\.line\b[^\r\n]*|#[^\r\n]*)?)*\r?\n'
+    save_base = scratch + extra_locals
+    for ret in returns:
+        reg = re.escape(ret.group(1))
+        moves = gap.join(
+            rf'[ \t]*move-object/16[ \t]+v{scratch + idx},[ \t]+v{save_base + idx}[ \t]*(?:#[^\r\n]*)?'
+            for idx in range(preserved_count)
+        )
+        ret_move = rf'[ \t]*move-object/16[ \t]+v{scratch + preserved_count},[ \t]+{reg}[ \t]*(?:#[^\r\n]*)?'
+        invoke = (
+            rf'[ \t]*invoke-static/range[ \t]+\{{v{scratch}[ \t]*\.\.[ \t]*v{scratch + preserved_count}\}},[ \t]*'
+            + re.escape(hook_desc) + r'[ \t]*(?:#[^\r\n]*)?'
+        )
+        res = rf'[ \t]*move-result-object[ \t]+{reg}[ \t]*(?:#[^\r\n]*)?'
+        site_re = re.compile(
+            rf'{moves}{gap}{ret_move}{gap}{invoke}{gap}{res}(?:\r?\n[ \t]*(?:\.line\b[^\r\n]*|#[^\r\n]*)?)*\Z'
+        )
+        if not site_re.search(method_body[:ret.start()]):
+            raise ValueError(
+                f"ContentProvider$Transport: {method_name} hook must directly feed return-object {ret.group(1)}"
+            )
+
+
 def verify_target_content(filename: str, content: str) -> None:
     """Run dedicated verification on smali content after patch or when already patched."""
     if filename == "ActivityThread.smali":
@@ -692,6 +1473,12 @@ def verify_target_content(filename: str, content: str) -> None:
     elif filename == "SystemServer.smali":
         if mod_ss is not None:
             mod_ss.verify(content)
+    elif filename == "AppsFilterBase.smali":
+        if mod_af is not None:
+            mod_af.verify(content)
+    elif filename == "AccessibilityManagerService.smali":
+        if mod_a11y is not None:
+            mod_a11y.verify(content)
     elif filename == "AndroidKeyStoreKeyPairGeneratorSpi.smali":
         body = _extract_method_body(
             content,
@@ -732,7 +1519,7 @@ def verify_target_content(filename: str, content: str) -> None:
             "engineGetCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;",
             "AndroidKeyStoreSpi"
         )
-        returns = re.findall(r'return-object\s+([vp]\d+)', body)
+        returns = re.findall(r'(?m)^[ \t]*return-object[ \t]+([vp]\d+)[ \t]*(?:#[^\r\n]*)?[ \t\r]*$', body)
         return_count = len(returns)
         hook_count = len(re.findall(r'KaoriosHook;->CertificateChainIfNeeded', body))
         if return_count == 0:
@@ -745,20 +1532,37 @@ def verify_target_content(filename: str, content: str) -> None:
         if ('Landroid/security/kaorios/KaoriosHook;->CertificateChainIfNeeded'
                 '([Ljava/security/cert/Certificate;)[Ljava/security/cert/Certificate;') in body:
             raise ValueError("AndroidKeyStoreSpi: legacy one-argument chain hook must be updated")
+        debug_gap = r'(?:\s*\.(?:line|local|end local|restart local)[^\r\n]*\r?\n|\s*\r?\n)*\s*'
+        three_arg = (
+            "Landroid/security/kaorios/KaoriosHook;->CertificateChainIfNeeded"
+            "(Ljava/lang/Object;Ljava/lang/String;[Ljava/security/cert/Certificate;)"
+            "[Ljava/security/cert/Certificate;"
+        )
         pairs = list(re.finditer(
             r'aput-object\s+[vp]\d+,\s*(?P<array>[vp]\d+),\s*[vp]\d+'
-            r'(?:\s*\.(?:line|local|end local|restart local)[^\n]*\n|\s*\n)*\s*'
-            r'invoke-static\s*\{p0, p1, (?P=array)\},\s*'
-            r'Landroid/security/kaorios/KaoriosHook;->CertificateChainIfNeeded'
-            r'\(Ljava/lang/Object;Ljava/lang/String;\[Ljava/security/cert/Certificate;\)\[Ljava/security/cert/Certificate;'
-            r'(?:\s*\.(?:line|local|end local|restart local)[^\n]*\n|\s*\n)*\s*'
-            r'move-result-object\s+(?P=array)'
-            r'(?:\s*\.(?:line|local|end local|restart local)[^\n]*\n|\s*\n)*\s*'
-            r'return-object\s+(?P=array)', body
+            + debug_gap
+            + r'invoke-static\s*\{p0, p1, (?P=array)\},\s*'
+            + re.escape(three_arg)
+            + debug_gap + r'move-result-object\s+(?P=array)'
+            + debug_gap + r'return-object\s+(?P=array)', body
         ))
-        if len(pairs) != hook_count:
+        ryu_target = (
+            "Landroid/security/keystore2/AndroidKeyStoreSpi;->projectryu$stock$engineGetCertificateChain"
+            "(Ljava/lang/String;)[Ljava/security/cert/Certificate;"
+        )
+        trampoline_pairs = list(re.finditer(
+            r'invoke-direct(?:/range)?\s*\{[^}]*\}\s*,\s*'
+            + re.escape(ryu_target)
+            + debug_gap + r'move-result-object\s+(?P<array>[vp]\d+)'
+            + debug_gap + r'invoke-static\s*\{p0, p1, (?P=array)\},\s*'
+            + re.escape(three_arg)
+            + debug_gap + r'move-result-object\s+(?P=array)'
+            + debug_gap + r'return-object\s+(?P=array)', body
+        ))
+        matched_coexist = (not pairs and len(trampoline_pairs) == 1 and hook_count == 1 and return_count == 1)
+        if len(pairs) != hook_count and not matched_coexist:
             raise ValueError("AndroidKeyStoreSpi: dataflow mismatch; hook must directly dominate its return")
-        if return_count == 3:
+        if return_count == 3 and not matched_coexist:
             null_reg = returns[0]
             if returns != [null_reg, pairs[0].group('array'), null_reg] or not re.search(
                 rf'const/4\s+{null_reg},\s*0x0\b', body[:pairs[0].start()]
@@ -778,16 +1582,10 @@ def verify_target_content(filename: str, content: str) -> None:
             r'const/4 v1, 0x0\s+aget-object v0, v0, v1\s+return-object v0\s+(?P=label)', leaf_body):
             raise ValueError("AndroidKeyStoreSpi: single certificate must delegate to the chain with stock fallback")
     elif filename == "Instrumentation.smali":
-        body1 = _extract_method_body(
-            content,
-            "newApplication(Ljava/lang/Class;Landroid/content/Context;)Landroid/app/Application;",
-            "Instrumentation"
-        )
-        body2 = _extract_method_body(
-            content,
-            "newApplication(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;)Landroid/app/Application;",
-            "Instrumentation"
-        )
+        m1_sig = "newApplication(Ljava/lang/Class;Landroid/content/Context;)Landroid/app/Application;"
+        m2_sig = "newApplication(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;)Landroid/app/Application;"
+        body1 = _extract_method_body(content, m1_sig, "Instrumentation")
+        body2 = _extract_method_body(content, m2_sig, "Instrumentation")
         returns1 = len(INSTRUMENTATION_RETURN_RE.findall(body1))
         returns2 = len(INSTRUMENTATION_RETURN_RE.findall(body2))
         hooks1 = len(INSTRUMENTATION_HOOK_RE.findall(body1))
@@ -802,20 +1600,20 @@ def verify_target_content(filename: str, content: str) -> None:
             )
         if hooks1 == 0 and hooks2 == 0:
             raise ValueError("Instrumentation: KaoriosHook initContext hook not found in either newApplication method")
-        class_header = content[content.rfind('.method', 0, content.find("newApplication(Ljava/lang/Class;Landroid/content/Context;)Landroid/app/Application;")):content.find("newApplication(Ljava/lang/Class;Landroid/content/Context;)Landroid/app/Application;")]
+        class_header = body1.splitlines()[0]
         class_context = 'p1' if re.search(r'\bstatic\b', class_header) else 'p2'
         for body, context_reg in ((body1, class_context), (body2, 'p3')):
             for ret in INSTRUMENTATION_RETURN_RE.finditer(body):
                 preceding = body[:ret.start()]
                 hook = re.search(
                     rf'(?m)^[ \t]*invoke-static(?:/range)?\s*\{{{context_reg}(?:\s*\.\.\s*{context_reg})?\}},\s*'
-                    r'Landroid/security/kaorios/KaoriosHook;->initContext\(Landroid/content/Context;\)V[ \t]*(?:#.*)?\s*\Z',
+                    r'Landroid/security/kaorios/KaoriosHook;->initContext\(Landroid/content/Context;\)V[ \t]*(?:#[^\r\n]*)?[ \t\r]*\s*\Z',
                     preceding
                 )
                 if hook is None:
                     raise ValueError("Instrumentation: initContext must directly dominate each return with the Context parameter")
     elif filename == "ApplicationPackageManager.smali":
-        pat = re.search(r'(\.method[^\n]*?hasSystemFeature\(Ljava/lang/String;I\)Z.*?\.end method)', content, flags=re.DOTALL)
+        pat = re.search(r'(\.method[^\r\n]*?hasSystemFeature\(Ljava/lang/String;I\)Z.*?^[ \t]*\.end method[ \t\r]*)', content, flags=re.DOTALL | re.MULTILINE)
         if pat is None:
             raise ValueError("ApplicationPackageManager: hasSystemFeature(Ljava/lang/String;I)Z method not found")
         body = pat.group(1)
@@ -838,26 +1636,159 @@ def verify_target_content(filename: str, content: str) -> None:
         )
         if sequence is None or body.count('KaoriosHook;->hasSystemFeature') != 1:
             raise ValueError("ApplicationPackageManager: invalid hasSystemFeature hook control flow")
-        if len(re.findall(rf'(?m)^\s*{re.escape(sequence.group("label"))}\s*$', body)) != 1:
+        if len(re.findall(rf'(?m)^\s*{re.escape(sequence.group("label"))}[ \t\r]*$', body)) != 1:
             raise ValueError("ApplicationPackageManager: stock branch target is not unique")
-        prefix = body[:sequence.start()]
-        prefix = re.sub(r'(?m)^\s*\.(?:method|registers|locals|param|line)\b[^\n]*$', '', prefix)
-        if prefix.strip():
+        if not _has_only_preamble_before(body[:sequence.start()]):
             raise ValueError("ApplicationPackageManager: hook is after stock logic")
+        for sig, hook_desc, name in (
+            (APM_INSTALLER_PKG_SIG, APM_INSTALLER_PKG_HOOK, "getInstallerPackageName"),
+            (APM_INSTALL_SOURCE_INFO_SIG, APM_INSTALL_SOURCE_INFO_HOOK, "getInstallSourceInfo"),
+        ):
+            span = _find_method_span_by_sig(content, sig)
+            if span is None:
+                continue
+            mbody = span[2]
+            ret_re = re.compile(r'(?m)^[ \t]*return-object[ \t]+([vp]\d+)[ \t]*(?:#[^\r\n]*)?[ \t\r]*$')
+            returns = list(ret_re.finditer(mbody))
+            hook_cnt = mbody.count(hook_desc)
+            if not returns or hook_cnt != len(returns):
+                raise ValueError(f"ApplicationPackageManager: {name} incomplete hook coverage")
+            expected_range_size = 1 if hook_desc == APM_INSTALLER_PKG_HOOK else 2
+            gap = r'(?:\r?\n[ \t]*(?:\.line\b[^\r\n]*|#[^\r\n]*)?)*\r?\n'
+            for ret in returns:
+                reg = re.escape(ret.group(1))
+                preceding = mbody[:ret.start()]
+                site = re.search(
+                    r'invoke-static/range\s*\{v(\d+)\s*\.\.\s*v(\d+)\},\s*'
+                    + re.escape(hook_desc) + gap
+                    + rf'[ \t]*move-result-object[ \t]+{reg}[ \t]*(?:#[^\r\n]*)?'
+                    + r'(?:\r?\n[ \t]*(?:\.line\b[^\r\n]*|#[^\r\n]*)?)*\Z',
+                    preceding,
+                )
+                if site is None:
+                    raise ValueError(
+                        f"ApplicationPackageManager: {name} hook does not directly feed return-object {ret.group(1)}"
+                    )
+                if int(site.group(2)) - int(site.group(1)) != expected_range_size:
+                    raise ValueError(f"ApplicationPackageManager: {name} invalid invoke-static/range arity")
     elif filename == 'Settings$NameValueCache.smali':
         body, _, _, entry = _name_value_entry(content)
+        if re.search(
+            r'(?m)^\s*invoke-static(?:/range)?[ \t]+\{[^}\r\n]*\},[ \t]*'
+            + re.escape(NAME_VALUE_LEGACY_BOOL) + r'[ \t]*(?:#[^\r\n]*)?[ \t\r]*$',
+            body,
+        ):
+            raise ValueError(
+                'NameValueCache: legacy boolean hook ABI; restore Settings$NameValueCache '
+                'from the matching stock ROM before applying the current String hook; '
+                '--update preserves this input'
+            )
         sequence = re.match(
             r'\s*invoke-static/range \{p1 \.\. p3\}, ' + re.escape(NAME_VALUE_HOOK) +
             r'\s+move-result-object v0\s+if-eqz v0, (?P<label>:[\w$]+)'
-            r'\s+return-object v0\s+(?P=label)\s*', body[entry:])
+            r'\s+return-object v0\s+(?P=label)[ \t\r]*(?:\r?\n|$)', body[entry:])
         if sequence is None or body.count('KaoriosHook;') != 1:
             raise ValueError('NameValueCache: invalid entry hook or incomplete hook coverage')
         label = sequence['label']
-        if len(re.findall(rf'(?m)^\s*{re.escape(label)}\s*$', body)) != 1:
+        if len(re.findall(rf'(?m)^[ \t]*{re.escape(label)}[ \t\r]*$', body)) != 1:
             raise ValueError('NameValueCache: stock fallback label is not unique')
         stock = body[entry + sequence.end():]
-        if not re.search(r'(?m)^\s*(?:return-object|throw)\b', stock):
+        if not re.search(r'(?m)^[ \t]*(?:return-object|throw)\b', stock):
             raise ValueError('unsupported NameValueCache stock fallback: no exit')
+    elif filename == "KeyStoreSecurityLevel.smali":
+        if not re.search(r'(?m)^\.field\b[^\r\n]*\bmSecurityLevelInt:I\b[ \t\r]*$', content):
+            raise ValueError("KeyStoreSecurityLevel: missing mSecurityLevelInt:I field declaration")
+        init_span = _find_method_span_by_sig(content, KSL_INIT_SIG)
+        if init_span is None:
+            raise ValueError("KeyStoreSecurityLevel: missing <init> method")
+        init_body = init_span[2]
+        init_rets = list(re.finditer(r'(?m)^[ \t]*return-void\b[ \t]*(?:#[^\r\n]*)?[ \t\r]*$', init_body))
+        init_iput_re = re.compile(
+            r'(?m)^[ \t]*iput\s+[vp]\d+,\s*[vp]\d+,\s*'
+            + re.escape(f"{KSL_CLASS_DESC}->mSecurityLevelInt:I") + r'[ \t]*(?:#[^\r\n]*)?[ \t\r]*$'
+        )
+        if not init_rets or len(init_iput_re.findall(init_body)) < len(init_rets):
+            raise ValueError("KeyStoreSecurityLevel: <init> must initialize mSecurityLevelInt:I before every return-void")
+        before_ret_re = re.compile(
+            r'(?m)^[ \t]*iput\s+[vp]\d+,\s*[vp]\d+,\s*'
+            + re.escape(f"{KSL_CLASS_DESC}->mSecurityLevelInt:I")
+            + r'[ \t]*(?:#[^\r\n]*)?(?:\r?\n[ \t]*(?:\.line\b[^\r\n]*|#[^\r\n]*)?)*\Z'
+        )
+        for ret in init_rets:
+            if not before_ret_re.search(init_body[:ret.start()]):
+                raise ValueError("KeyStoreSecurityLevel: <init> return-void not preceded by mSecurityLevelInt:I initialization")
+        setter_span = _find_method_span_by_sig(content, "setSecurityLevelInt(I)V")
+        if setter_span is None:
+            raise ValueError("KeyStoreSecurityLevel: missing setSecurityLevelInt(I)V setter")
+        setter_iput_re = re.compile(
+            r'(?m)^[ \t]*iput\s+p1,\s*p0,\s*'
+            + re.escape(f"{KSL_CLASS_DESC}->mSecurityLevelInt:I") + r'[ \t]*(?:#[^\r\n]*)?[ \t\r]*$'
+        )
+        if not (setter_iput_re.search(setter_span[2]) and re.search(r'(?m)^[ \t]*return-void\b', setter_span[2])):
+            raise ValueError("KeyStoreSecurityLevel: setSecurityLevelInt(I)V must write p1 to p0.mSecurityLevelInt:I and return")
+        gspan = _find_method_span_by_sig(content, KSL_GEN_SIG)
+        if gspan is None or gspan[2].count(KSL_MAYBE_GEN_HOOK) != 1:
+            raise ValueError("KeyStoreSecurityLevel: generateKey missing maybeGenerateKey pre-hook")
+        stock_tail = gspan[2][gspan[2].index(KSL_MAYBE_GEN_HOOK):]
+        ret_cnt = len(re.findall(r'(?m)^[ \t]*return-object\b', stock_tail))
+        post_cnt = stock_tail.count(KSL_POST_GEN_HOOK)
+        if ret_cnt < 1 or post_cnt != ret_cnt - 1:
+            raise ValueError("KeyStoreSecurityLevel: generateKey missing postGenerateKey hook")
+    elif filename == "KeyStore2.smali":
+        gspan = _find_method_span_by_sig(content, KS2_GET_SIG)
+        if gspan is None or gspan[2].count(KS2_PRE_GET_HOOK) != 1:
+            raise ValueError("KeyStore2: getKeyEntry missing preGetKeyEntry hook")
+        tail = gspan[2][gspan[2].index(KS2_PRE_GET_HOOK):]
+        ret_cnt = len(re.findall(r'(?m)^[ \t]*return-object\b', tail))
+        post_cnt = tail.count(KS2_POST_GET_HOOK)
+        if ret_cnt < 1 or post_cnt != ret_cnt - 1:
+            raise ValueError("KeyStore2: getKeyEntry missing postGetKeyEntry hook")
+        del_span = _find_method_span_by_sig(content, KS2_DEL_SIG)
+        if del_span is not None and del_span[2].count(KS2_DELETE_HOOK) != 1:
+            raise ValueError("KeyStore2: deleteKey missing deleteKeyIfVirtual hook")
+        sec_level_text = None
+        lam = KS2_LAMBDA_RE.search(content)
+        if lam is not None and "KeyStoreSecurityLevel;-><init>" in lam.group(1):
+            sec_level_text = lam.group(1)
+        else:
+            direct = _find_method_span_by_sig(content, KS2_GET_SEC_LEVEL_SIG)
+            if direct is not None and "KeyStoreSecurityLevel;-><init>" in direct[2]:
+                sec_level_text = direct[2]
+        if sec_level_text is not None:
+            header_line = sec_level_text.splitlines()[0]
+            _, sec_slot = _parse_method_param_types(header_line)
+            if sec_slot is not None:
+                l_ret_cnt = len(re.findall(r'(?m)^[ \t]*return-object\b', sec_level_text))
+                set_sec_cnt = sec_level_text.count("setSecurityLevelInt(I)V")
+                if l_ret_cnt < 1 or set_sec_cnt != l_ret_cnt:
+                    raise ValueError(
+                        f"KeyStore2: securityLevel factory missing setSecurityLevelInt(I)V call on all returns ({set_sec_cnt}/{l_ret_cnt})"
+                    )
+                labels = re.findall(r'(?m)^[ \t]*(:[A-Za-z0-9_$]+)[ \t\r]*$', sec_level_text)
+                if len(labels) != len(set(labels)):
+                    raise ValueError("KeyStore2: securityLevel factory contains duplicate labels")
+        else:
+            code_only = "\n".join(_strip_data(line) for line in content.splitlines())
+            if KS2_KSL_INIT_SIG in code_only and "setSecurityLevelInt(I)V" not in code_only:
+                raise ValueError(
+                    "KeyStore2: constructs KeyStoreSecurityLevel without wiring setSecurityLevelInt(I)V (unsupported getSecurityLevel/lambda layout)"
+                )
+    elif filename == "ContentProvider$Transport.smali":
+        cspan = None
+        for sig in CPT_CALL_SIGS:
+            cspan = _find_method_span_by_sig(content, sig)
+            if cspan is not None:
+                break
+        if cspan is None:
+            raise ValueError("ContentProvider$Transport: call method not found")
+        _verify_cpt_hooked_returns(cspan[2], "call", CPT_CALL_HOOK, extra_locals=5, preserved_count=4)
+        qspan = None
+        for sig in CPT_QUERY_SIGS:
+            qspan = _find_method_span_by_sig(content, sig)
+            if qspan is not None:
+                break
+        if qspan is not None:
+            _verify_cpt_hooked_returns(qspan[2], "query", CPT_QUERY_HOOK, extra_locals=3, preserved_count=2)
     elif filename == "Build.smali":
         fields_null = [
             "BRAND", "BRAND_FOR_ATTESTATION", "DEVICE", "DEVICE_FOR_ATTESTATION",
@@ -904,8 +1835,13 @@ def apply_target_patch(filename: str, content: str, targets: dict, update: bool 
         'ActivityThread.smali': 'Landroid/app/ActivityThread;',
         'ComputerEngine.smali': 'Lcom/android/server/pm/ComputerEngine;',
         'SystemServer.smali': 'Lcom/android/server/SystemServer;',
+        'AppsFilterBase.smali': 'Lcom/android/server/pm/AppsFilterBase;',
+        'AccessibilityManagerService.smali': 'Lcom/android/server/accessibility/AccessibilityManagerService;',
         'AndroidKeyStoreKeyPairGeneratorSpi.smali': 'Landroid/security/keystore2/AndroidKeyStoreKeyPairGeneratorSpi;',
         'AndroidKeyStoreSpi.smali': 'Landroid/security/keystore2/AndroidKeyStoreSpi;',
+        'KeyStoreSecurityLevel.smali': 'Landroid/security/KeyStoreSecurityLevel;',
+        'KeyStore2.smali': 'Landroid/security/KeyStore2;',
+        'ContentProvider$Transport.smali': 'Landroid/content/ContentProvider$Transport;',
         'Instrumentation.smali': 'Landroid/app/Instrumentation;',
         'ApplicationPackageManager.smali': 'Landroid/app/ApplicationPackageManager;',
         'Settings$NameValueCache.smali': 'Landroid/provider/Settings$NameValueCache;',
@@ -913,12 +1849,12 @@ def apply_target_patch(filename: str, content: str, targets: dict, update: bool 
         'Build$VERSION.smali': 'Landroid/os/Build$VERSION;',
     }
     owner = owners.get(filename)
-    declarations = re.findall(r'(?m)^\.class[ \t]+(?:[^\r\n]*?[ \t]+)?(L[^\s;]+;)[ \t]*$', content)
+    declarations = re.findall(r'(?m)^\.class[ \t]+(?:[^\r\n]*?[ \t]+)?(L[^\s;]+;)[ \t\r]*$', content)
     if owner is None or declarations != [owner]:
         return PatchStatus.UNSUPPORTED_LAYOUT, content, f'{filename}: expected class descriptor {owner}'
 
     try:
-        headers = re.findall(r'(?m)^\.method[^\n]*?\s+([^\s(]+\([^\n]*)$', content)
+        headers = re.findall(r'(?m)^\.method[^\r\n]*?[ \t]+([^\s(]+\([^\r\n]*?)[ \t\r]*$', content)
         if len(headers) != len(set(headers)):
             raise ValueError(f'{filename}: ambiguous duplicate method declaration')
         import inspect
@@ -992,8 +1928,13 @@ def process_files(root_path: str | Path, mode: str, slow: bool = True, update: b
             "ActivityThread.smali": patch_activity_thread,
             "ComputerEngine.smali": patch_computer_engine,
             "SystemServer.smali": patch_system_server,
+            "AppsFilterBase.smali": patch_apps_filter_base,
+            "AccessibilityManagerService.smali": patch_accessibility_manager_service,
             "AndroidKeyStoreKeyPairGeneratorSpi.smali": patch_keystore_generator,
             "AndroidKeyStoreSpi.smali": patch_keystore_spi,
+            "KeyStoreSecurityLevel.smali": patch_keystore_security_level,
+            "KeyStore2.smali": patch_keystore2,
+            "ContentProvider$Transport.smali": patch_content_provider_transport,
             "ApplicationPackageManager.smali": patch_app_pkg_manager,
             "Instrumentation.smali": patch_instrumentation,
             "Settings$NameValueCache.smali": patch_name_value_cache,
@@ -1150,10 +2091,10 @@ def process_files(root_path: str | Path, mode: str, slow: bool = True, update: b
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Kaorios Android 13-17 Auto-Patcher")
+    parser = argparse.ArgumentParser(description="Kaorios Android 12-17 Auto-Patcher")
     parser.add_argument("path", nargs="?", default=None, help="Directory or smali file to patch")
-    parser.add_argument("--mode", choices=["1", "2", "3"], default=None, help="1=Hooks (A13-A17), 2=Build Spoof (A17 only), 3=Hooks + Build Spoof (A17 only)")
-    parser.add_argument("--android-version", choices=["13", "14", "15", "16", "17"], default=None,
+    parser.add_argument("--mode", choices=["1", "2", "3"], default=None, help="1=Hooks (A12-A17), 2=Build Spoof (A17 only), 3=Hooks + Build Spoof (A17 only)")
+    parser.add_argument("--android-version", choices=["12", "13", "14", "15", "16", "17"], default=None,
                         help="Target Android generation. Required for documented usage; mode 2/3 only support 17.")
     parser.add_argument("--update", "-u", action="store_true", help="Update and rewrite targets even if already patched (Verifier PASS)")
     parser.add_argument("--no-delay", action="store_true", help="Disable output animation delays")
@@ -1164,7 +2105,7 @@ def main() -> None:
     # older automation, but documented invocations must pass it explicitly.
     if args.path is not None and args.mode is not None:
         if args.android_version is not None and args.mode in ("2", "3") and args.android_version != "17":
-            parser.error("mode 2/3 contains the Android 17-only Build spoof; use mode 1 on Android 13-16")
+            parser.error("mode 2/3 contains the Android 17-only Build spoof; use mode 1 on Android 12-16")
         if args.android_version is None:
             print("[!] --android-version not supplied; using layout detection only (legacy compatibility).")
         else:
@@ -1175,17 +2116,17 @@ def main() -> None:
 
     # Interactive mode
     print("========================================")
-    print("   KAORIOS PATCHER — ANDROID 13 → 17")
+    print("   KAORIOS PATCHER — ANDROID 12 → 17")
     print("========================================")
-    print("  [1]. Patch Kaorios Hooks (Android 13-17; layout verified)")
+    print("  [1]. Patch Kaorios Hooks (Android 12-17; layout verified)")
     print("  [2]. Patch Build Spoof (Android 17 only)")
     print("  [3]. Hooks + Build Spoof (Android 17 only)")
 
     try:
         android_version = args.android_version
         if android_version is None:
-            android_version = input("\n-> Android version (13/14/15/16/17): ").strip()
-        if android_version not in ("13", "14", "15", "16", "17"):
+            android_version = input("\n-> Android version (12/13/14/15/16/17): ").strip()
+        if android_version not in ("12", "13", "14", "15", "16", "17"):
             print("Android version không hợp lệ!")
             sys.exit(1)
 
@@ -1196,7 +2137,7 @@ def main() -> None:
             print("Lựa chọn không hợp lệ!")
             sys.exit(1)
         if mode in ("2", "3") and android_version != "17":
-            print("Mode 2/3 có Build spoof riêng Android 17. Android 13-16 dùng mode 1.")
+            print("Mode 2/3 có Build spoof riêng Android 17. Android 12-16 dùng mode 1.")
             sys.exit(1)
 
         update = args.update

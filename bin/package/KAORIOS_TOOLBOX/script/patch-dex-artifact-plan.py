@@ -26,7 +26,11 @@ def compute_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def find_owners(unpacked_dir: Path, target_descs: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+def find_owners(
+    unpacked_dir: Path,
+    target_descs: list[str],
+    optional_descs: list[str] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
     dex_files = sorted(
         [
             p
@@ -52,6 +56,15 @@ def find_owners(unpacked_dir: Path, target_descs: list[str]) -> tuple[dict[str, 
                 f"expected exactly one DEX defining {desc}; found {len(matched)}: {matched}"
             )
         target_owners[desc] = matched[0]
+
+    for desc in optional_descs or ():
+        matched = [dex_name for dex_name, classes in dex_classes.items() if desc in classes]
+        if len(matched) > 1:
+            raise ValueError(
+                f"expected at most one DEX defining optional {desc}; found {len(matched)}: {matched}"
+            )
+        if len(matched) == 1:
+            target_owners[desc] = matched[0]
 
     return target_owners, before_hashes
 
@@ -82,6 +95,7 @@ def main() -> None:
     plan_parser = subparsers.add_parser("plan")
     plan_parser.add_argument("unpacked_dir", type=Path)
     plan_parser.add_argument("target_descs", nargs="+", type=str)
+    plan_parser.add_argument("--optional", action="append", default=[], dest="optional_descs")
     plan_parser.add_argument("--save-hashes", type=Path)
 
     verify_parser = subparsers.add_parser("verify-untouched")
@@ -92,11 +106,11 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.subcommand == "plan":
-        owners, before_hashes = find_owners(args.unpacked_dir, args.target_descs)
+        owners, before_hashes = find_owners(args.unpacked_dir, args.target_descs, args.optional_descs)
         if args.save_hashes:
             args.save_hashes.write_text(json.dumps(before_hashes, indent=2), encoding="utf-8")
         unique_owners = sorted(list(set(owners.values())))
-        if len(args.target_descs) == 1:
+        if len(args.target_descs) == 1 and not args.optional_descs:
             print(f"OWNER_DEX={owners[args.target_descs[0]]}")
         for desc, dex in owners.items():
             short_name = desc.strip("L;").split("/")[-1]

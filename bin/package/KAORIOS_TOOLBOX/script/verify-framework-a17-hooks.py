@@ -68,6 +68,12 @@ def verify_kaorios_hook(smali_root: Path) -> Path:
     planner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(planner)
     planner.validate_kaorios_hook_smali(text)
+    hooks_matches = sorted(smali_root.rglob("android/security/kaorios/KaoriosHooks.smali"))
+    if len(hooks_matches) != 1:
+        raise ValueError(
+            "expected exactly one android/security/kaorios/KaoriosHooks.smali below "
+            f"{smali_root}; found {len(hooks_matches)}"
+        )
     return hook_file
 
 
@@ -97,21 +103,39 @@ def load_framework_module(filename: str):
     return module
 
 
-def caller_files(smali_root: Path) -> list[Path]:
-    files = []
-    for relative in load_framework_module('framework_hook_manifest.py').FRAMEWORK_HOOKS:
+def _check_caller_descriptor(path: Path, relative: str) -> None:
+    expected = 'L' + relative[:-6] + ';'
+    declarations = re.findall(
+        r'(?m)^\.class[ \t]+(?:[^\r\n]*?[ \t]+)?(L[^\s;]+;)[ \t\r]*$',
+        path.read_bytes().decode('utf-8'))
+    if declarations != [expected]:
+        raise ValueError(f'{path}: expected class descriptor {expected}')
+
+
+def caller_entries(smali_root: Path) -> list[tuple[str, str, Path]]:
+    manifest = load_framework_module('framework_hook_manifest.py')
+    entries: list[tuple[str, str, Path]] = []
+    for relative, fn_name in manifest.FRAMEWORK_HOOKS.items():
         matches = sorted(smali_root.rglob(relative))
         if len(matches) != 1:
             raise ValueError(f'expected exactly one {relative}; found {len(matches)}')
         path = matches[0]
-        expected = 'L' + relative[:-6] + ';'
-        declarations = re.findall(
-            r'(?m)^\.class[ \t]+(?:[^\r\n]*?[ \t]+)?(L[^\s;]+;)[ \t]*$',
-            path.read_bytes().decode('utf-8'))
-        if declarations != [expected]:
-            raise ValueError(f'{path}: expected class descriptor {expected}')
-        files.append(path)
-    return files
+        _check_caller_descriptor(path, relative)
+        entries.append((relative, fn_name, path))
+    for relative, fn_name in getattr(manifest, 'OPTIONAL_FRAMEWORK_HOOKS', {}).items():
+        matches = sorted(smali_root.rglob(relative))
+        if not matches:
+            continue
+        if len(matches) != 1:
+            raise ValueError(f'expected at most one {relative}; found {len(matches)}')
+        path = matches[0]
+        _check_caller_descriptor(path, relative)
+        entries.append((relative, fn_name, path))
+    return entries
+
+
+def caller_files(smali_root: Path) -> list[Path]:
+    return [path for _, _, path in caller_entries(smali_root)]
 
 
 def verify_caller(smali_root: Path) -> Path:
