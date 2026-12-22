@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Kaorios Toolbox v2.0.6.4 for HyperMOS (payload 9223d72 + libkaoripif 3a88690 + Toolbox ge166f03).
+# Kaorios Toolbox v2.0.6.4 for HyperMOS (payload 9223d72 + libkaoripif 3a88690 + Toolbox g56611ac).
 # script/ handles hook patching and fail-closed verification:
 #   framework.jar : patch-framework-a17-artifact.sh (payload import + core/KeyStore2/ContentProvider callers)
 #   services.jar  : patch-services-a17-artifact.sh  (ComputerEngine + SystemServer + AppsFilterBase + AccessibilityManagerService)
@@ -19,11 +19,11 @@ BAKSMALI="$work_dir/bin/apktool/baksmaliv2.jar"
 SMALI="$work_dir/bin/apktool/smaliv2.jar"
 IMAGES="$work_dir/build/baserom/images"
 
-# Pinned v2.0.6.4 release assets (Kaorios-Patcher a434984 offline payload 9223d72 + 3a88690,
-# Kaorios-Toolbox 2.0.6.4 ge166f03 APK).
+# Pinned v2.0.6.4 assets (Kaorios-Patcher a434984 offline payload 9223d72 + 3a88690,
+# Kaorios-Toolbox 2.0.6.4 g56611ac APK, author build not yet on the GitHub release).
 declare -A PIN=(
   [app/classes.dex]=4e3e9ee4f8e2fb6a4e85bb68d9c5978be8f5b1e8598f12f59a82b3106642e2d2
-  [app/KaoriosToolbox.apk]=c96865c70698f4c21b47f63ab5123dd683d764b9e09cccd70c301d3f75220ae0
+  [app/KaoriosToolbox.apk]=1cb6bb59cdfca4bbb264cef6c168719f9268e0e6528ec2e379273f543458a7ef
   [app/lib/arm64-v8a/libkaoripif.so]=e057130822d7868b2250d8d7392e6fb99d094edb09bc9d60f56143526927e167
   [app/lib/armeabi-v7a/libkaoripif.so]=00d4605f5aadd05e44a06521b9868e0ad0554ddc4456180dd939fa3db38ea9f9
 )
