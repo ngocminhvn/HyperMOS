@@ -205,97 +205,11 @@ recompile_jar() {
   if [ -f "$output_dir/.corepatch_verify" ]; then
     local -A orig_hashes=()
     local hdir hval required_count changed_any=0 vdir vhash
-    while IFS=
-    [ -d "$smali_dir" ] || continue
-    local dir_name
-    dir_name=$(basename "$smali_dir")
-    local dex_name
-    if [ "$dir_name" = "smali" ]; then
-      dex_name="classes.dex"
-    else
-      # smali_classes2 -> classes2.dex
-      dex_name="${dir_name#smali_}.dex"
-    fi
-
-    java -jar "$TOOLS_DIR/smaliv2.jar" a $api_flag "$smali_dir" -o "$output_dir/$dex_name" || {
-      err "smali failed to assemble $dir_name"
-      return 1
-    }
-    # Remove smali dir after successful assembly
-    [ -f "$output_dir/$dex_name" ] && rm -rf "$smali_dir"
-  done
-
-  # Remove internal CorePatch verification metadata before creating the JAR.
-  rm -f "$output_dir/.corepatch_verify" "$output_dir/.corepatch_smali_hashes"
-  # Remove apktool artifacts if leftover from previous runs
-  rm -f "$output_dir/apktool.yml" 2>/dev/null || true
-
-  # Create JAR (uncompressed ZIP) - try 7z first, fall back to zip
-  rm -f "$WORK_DIR/$patched_jar" 2>/dev/null || true
-  if command -v 7z > /dev/null 2>&1; then
-    (cd "$output_dir" && 7z a -tzip -mx=0 "$WORK_DIR/$patched_jar" . > /dev/null 2>&1) || {
-      err "7z failed to create JAR archive"
-      return 1
-    }
-  else
-    (cd "$output_dir" && zip -r -0 "$WORK_DIR/$patched_jar" . > /dev/null 2>&1) || {
-      err "zip failed to create JAR archive"
-      return 1
-    }
-  fi
-
-  java -jar "$TOOLS_DIR/timestamp.jar" "$patched_jar" 1199145600
-
-  log "Created patched JAR: $patched_jar"
-  echo "$patched_jar"
-}
-\t' read -r hdir hval; do
+    while IFS=$'\t' read -r hdir hval; do
       [ -n "$hdir" ] && orig_hashes["$hdir"]="$hval"
     done < "$output_dir/.corepatch_smali_hashes"
 
-    required_count=$(grep -c 
-    [ -d "$smali_dir" ] || continue
-    local dir_name
-    dir_name=$(basename "$smali_dir")
-    local dex_name
-    if [ "$dir_name" = "smali" ]; then
-      dex_name="classes.dex"
-    else
-      # smali_classes2 -> classes2.dex
-      dex_name="${dir_name#smali_}.dex"
-    fi
-
-    java -jar "$TOOLS_DIR/smaliv2.jar" a $api_flag "$smali_dir" -o "$output_dir/$dex_name" || {
-      err "smali failed to assemble $dir_name"
-      return 1
-    }
-    # Remove smali dir after successful assembly
-    [ -f "$output_dir/$dex_name" ] && rm -rf "$smali_dir"
-  done
-
-  # Remove apktool artifacts if leftover from previous runs
-  rm -f "$output_dir/apktool.yml" 2>/dev/null || true
-
-  # Create JAR (uncompressed ZIP) - try 7z first, fall back to zip
-  rm -f "$WORK_DIR/$patched_jar" 2>/dev/null || true
-  if command -v 7z > /dev/null 2>&1; then
-    (cd "$output_dir" && 7z a -tzip -mx=0 "$WORK_DIR/$patched_jar" . > /dev/null 2>&1) || {
-      err "7z failed to create JAR archive"
-      return 1
-    }
-  else
-    (cd "$output_dir" && zip -r -0 "$WORK_DIR/$patched_jar" . > /dev/null 2>&1) || {
-      err "zip failed to create JAR archive"
-      return 1
-    }
-  fi
-
-  java -jar "$TOOLS_DIR/timestamp.jar" "$patched_jar" 1199145600
-
-  log "Created patched JAR: $patched_jar"
-  echo "$patched_jar"
-}
-^required\t' "$output_dir/.corepatch_verify" || true)
+    required_count=$(grep -c $'^required\t' "$output_dir/.corepatch_verify" || true)
     for vdir in "${!orig_hashes[@]}"; do
       vhash=$(_smali_dir_hash "$output_dir/$vdir")
       if [ "$vhash" != "${orig_hashes[$vdir]}" ]; then
@@ -321,49 +235,7 @@ recompile_jar() {
     fi
 
     local vkind vdesc vsha vrel vfile
-    while IFS=
-    [ -d "$smali_dir" ] || continue
-    local dir_name
-    dir_name=$(basename "$smali_dir")
-    local dex_name
-    if [ "$dir_name" = "smali" ]; then
-      dex_name="classes.dex"
-    else
-      # smali_classes2 -> classes2.dex
-      dex_name="${dir_name#smali_}.dex"
-    fi
-
-    java -jar "$TOOLS_DIR/smaliv2.jar" a $api_flag "$smali_dir" -o "$output_dir/$dex_name" || {
-      err "smali failed to assemble $dir_name"
-      return 1
-    }
-    # Remove smali dir after successful assembly
-    [ -f "$output_dir/$dex_name" ] && rm -rf "$smali_dir"
-  done
-
-  # Remove apktool artifacts if leftover from previous runs
-  rm -f "$output_dir/apktool.yml" 2>/dev/null || true
-
-  # Create JAR (uncompressed ZIP) - try 7z first, fall back to zip
-  rm -f "$WORK_DIR/$patched_jar" 2>/dev/null || true
-  if command -v 7z > /dev/null 2>&1; then
-    (cd "$output_dir" && 7z a -tzip -mx=0 "$WORK_DIR/$patched_jar" . > /dev/null 2>&1) || {
-      err "7z failed to create JAR archive"
-      return 1
-    }
-  else
-    (cd "$output_dir" && zip -r -0 "$WORK_DIR/$patched_jar" . > /dev/null 2>&1) || {
-      err "zip failed to create JAR archive"
-      return 1
-    }
-  fi
-
-  java -jar "$TOOLS_DIR/timestamp.jar" "$patched_jar" 1199145600
-
-  log "Created patched JAR: $patched_jar"
-  echo "$patched_jar"
-}
-\t' read -r vkind vdesc vsha vrel; do
+    while IFS=$'\t' read -r vkind vdesc vsha vrel; do
       [ "$vkind" = "required" ] || continue
       vfile="$output_dir/$vrel"
       if [ ! -f "$vfile" ]; then
@@ -398,6 +270,8 @@ recompile_jar() {
     [ -f "$output_dir/$dex_name" ] && rm -rf "$smali_dir"
   done
 
+  # Remove internal CorePatch verification metadata before creating the JAR.
+  rm -f "$output_dir/.corepatch_verify" "$output_dir/.corepatch_smali_hashes"
   # Remove apktool artifacts if leftover from previous runs
   rm -f "$output_dir/apktool.yml" 2>/dev/null || true
 
