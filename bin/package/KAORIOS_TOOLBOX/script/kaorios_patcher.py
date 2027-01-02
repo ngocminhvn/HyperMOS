@@ -720,15 +720,91 @@ def patch_keystore_spi(content: str, update: bool = False) -> tuple[str, bool]:
 
 
 INSTRUMENTATION_HOOK_RE = re.compile(
-    r'(?m)^[ \t]*invoke-static(?:/range)?\s*\{p\d+(?:\s*\.\.\s*p\d+)?\},\s*'
+    r'(?m)^[ \t]*invoke-static(?:/range)?\s*\{[vp]\d+(?:\s*\.\.\s*[vp]\d+)?\},\s*'
     r'Landroid/security/kaorios/KaoriosHook;->initContext\(Landroid/content/Context;\)V[ \t]*(?:#[^\r\n]*)?[ \t\r]*$'
 )
 INSTRUMENTATION_RETURN_RE = re.compile(r'(?m)^[ \t]*return-object[ \t]+[vp]\d+[ \t]*(?:#[^\r\n]*)?[ \t\r]*$')
 INSTRUMENTATION_ANY_RETURN_RE = re.compile(r'(?m)^([ \t]*)(return-object[ \t]+[vp]\d+[ \t]*(?:#[^\r\n]*)?[ \t\r]*)$')
+INSTRUMENTATION_WRITE_DEST_OPCODE = (
+    r'(?:move(?:-(?:object|wide|result|result-object|result-wide|exception))?(?:/(?:from16|16))?'
+    r'|const(?:[/-][a-z0-9]+)*'
+    r'|new-(?:instance|array)'
+    r'|[isa]get(?:-[a-z0-9]+)*'
+    r'|check-cast'
+    r'|array-length|instance-of'
+    r'|cmp[a-z-]*'
+    r'|(?:add|sub|mul|div|rem|and|or|xor|shl|shr|ushr|rsub|neg|not)-[a-z0-9/-]+'
+    r'|[a-z]+-to-[a-z]+)'
+)
+
+
+def _instr_is_reg_written(method_body: str, reg: str) -> bool:
+    pat = re.compile(
+        rf'(?m)^[ \t]*{INSTRUMENTATION_WRITE_DEST_OPCODE}[ \t]+{re.escape(reg)}(?:[ \t]*,|(?=[ \t]*(?:#|$)))'
+    )
+    return any(pat.search(_strip_data(raw)) for raw in method_body.splitlines())
+
+
+def _instr_find_preserved_context_reg(method_body: str, param: str) -> str | None:
+    save_re = re.compile(
+        rf'(?m)^[ \t]*move-object(?:/16|/from16)?[ \t]+(v\d+)[ \t]*,[ \t]*{re.escape(param)}[ \t]*$'
+    )
+    for m in save_re.finditer(method_body):
+        saved_reg = m.group(1)
+        line_start = method_body.rfind('\n', 0, m.start())
+        line_start = 0 if line_start < 0 else line_start + 1
+        line_end = method_body.find('\n', m.end())
+        line_end = len(method_body) if line_end < 0 else line_end
+        before_save = method_body[:line_start]
+        if _instr_is_reg_written(before_save, param):
+            continue
+        after_save = method_body[line_end:]
+        if _instr_is_reg_written(before_save, saved_reg) or _instr_is_reg_written(after_save, saved_reg):
+            continue
+        return saved_reg
+    return None
+
+
+def _instr_allowed_context_regs(method_body: str, param: str) -> set[str]:
+    preserved = _instr_find_preserved_context_reg(method_body, param)
+    if _instr_is_reg_written(method_body, param):
+        return {preserved} if preserved else set()
+    res = {param}
+    if preserved:
+        res.add(preserved)
+    return res
+
+
+def _instr_resolve_context_slot(method_header: str, method_name: str, param: str) -> int:
+    is_static = "Class;" in method_name and bool(re.search(r'\bstatic\b', method_header))
+    expected = 1 if is_static else (2 if "Class;" in method_name else 3)
+    if f"p{expected}" != param:
+        raise ValueError(f"Instrumentation: unexpected context param {param} for {method_header}")
+    return expected
+
+
+def _instr_is_method_hooks_valid(method_body: str, param: str) -> bool:
+    returns = list(INSTRUMENTATION_RETURN_RE.finditer(method_body))
+    hooks = list(INSTRUMENTATION_HOOK_RE.finditer(method_body))
+    if not returns or len(returns) != len(hooks):
+        return False
+    allowed = _instr_allowed_context_regs(method_body, param)
+    if not allowed:
+        return False
+    for ret, hook in zip(returns, hooks):
+        args_m = re.search(r'\{([^}]*)\}', hook.group())
+        if args_m is None:
+            return False
+        args = args_m.group(1).replace(' ', '')
+        if not any(args in (r, f'{r}..{r}') for r in allowed):
+            return False
+        if hook.end() > ret.start() or method_body[hook.end():ret.start()].strip():
+            return False
+    return True
 
 
 def patch_instrumentation(content: str, update: bool = False) -> tuple[str, bool]:
-    def patch_method(text: str, method_name: str, default_param: str) -> tuple[str, bool]:
+    def patch_method(text: str, method_name: str, default_param: str, do_update: bool) -> tuple[str, bool]:
         nl = "\r\n" if "\r\n" in text else "\n"
         anchor = re.search(r'(?m)^\.method[^\r\n]* ' + re.escape(method_name) + r'[ \t\r]*$', text)
         if anchor is None:
@@ -743,54 +819,57 @@ def patch_instrumentation(content: str, update: bool = False) -> tuple[str, bool
         param = "p1" if ("Class;" in method_name and re.search(r'\bstatic\b', header)) else default_param
 
         if INSTRUMENTATION_HOOK_RE.search(method_body):
-            try:
-                returns = list(INSTRUMENTATION_RETURN_RE.finditer(method_body))
-                hooks = list(INSTRUMENTATION_HOOK_RE.finditer(method_body))
-                if not returns or len(returns) != len(hooks):
-                    raise ValueError('Instrumentation: incomplete method hook coverage')
-                for ret, hook in zip(returns, hooks):
-                    args = re.search(r'\{([^}]*)\}', hook.group())[1].replace(' ', '')
-                    if args not in (param, f'{param}..{param}') or hook.end() > ret.start() or method_body[hook.end():ret.start()].strip():
-                        raise ValueError('Instrumentation: initContext must directly dominate each return')
+            if _instr_is_method_hooks_valid(method_body, param):
                 return text, False
-            except ValueError:
-                if not update:
-                    raise
+            if not do_update:
+                raise ValueError('Instrumentation: initContext must directly dominate each return')
             stripped_body = INSTRUMENTATION_HOOK_RE.sub('', method_body)
             clean_text = text[:start] + stripped_body + text[end:]
-            patched, _ = patch_method(clean_text, method_name, param)
+            patched, _ = patch_method(clean_text, method_name, param, False)
             return patched, True
 
-        matches = list(INSTRUMENTATION_ANY_RETURN_RE.finditer(method_body))
+        needs_preserve = _instr_is_reg_written(method_body, param)
+        new_body = method_body
+        if needs_preserve:
+            param_types, _ = _parse_method_param_types(header)
+            slot = _instr_resolve_context_slot(header, method_name, param)
+            new_body, _base, _scratch, _inject_at, saved = _normalize_with_preserved(
+                method_body, param_types, 0, [slot]
+            )
+            saved_idx = saved[slot]
+            context_reg = f"v{saved_idx}"
+            real_reg_num = saved_idx
+        else:
+            context_reg = param
+            reg_match = re.search(r'\.(registers|locals)\s+(\d+)', method_body)
+            real_reg_num = 0
+            if reg_match:
+                directive = reg_match.group(1)
+                count = int(reg_match.group(2))
+                param_num = int(param[1:])
+                if directive == "registers":
+                    p_count = (2 if param == "p1" else 3) if "Class;" in method_name else 4
+                    real_reg_num = count - p_count + param_num
+                else:
+                    real_reg_num = count + param_num
+
+        matches = list(INSTRUMENTATION_ANY_RETURN_RE.finditer(new_body))
         if not matches:
             raise ValueError(f"return-object not found in {method_name}")
 
-        reg_match = re.search(r'\.(registers|locals)\s+(\d+)', method_body)
-        real_reg_num = 0
-        if reg_match:
-            directive = reg_match.group(1)
-            count = int(reg_match.group(2))
-            param_num = int(param[1:])
-            if directive == "registers":
-                p_count = (2 if param == "p1" else 3) if "Class;" in method_name else 4
-                real_reg_num = count - p_count + param_num
-            else:
-                real_reg_num = count + param_num
-
         if real_reg_num > 15:
-            invoke_str = f"invoke-static/range {{{param} .. {param}}}, Landroid/security/kaorios/KaoriosHook;->initContext(Landroid/content/Context;)V"
+            invoke_str = f"invoke-static/range {{{context_reg} .. {context_reg}}}, Landroid/security/kaorios/KaoriosHook;->initContext(Landroid/content/Context;)V"
         else:
-            invoke_str = f"invoke-static {{{param}}}, Landroid/security/kaorios/KaoriosHook;->initContext(Landroid/content/Context;)V"
+            invoke_str = f"invoke-static {{{context_reg}}}, Landroid/security/kaorios/KaoriosHook;->initContext(Landroid/content/Context;)V"
 
-        new_body = method_body
         for m in reversed(matches):
             indent, ret_line = m.group(1), m.group(2)
             inject = f"{indent}{invoke_str}{nl}{nl}{indent}{ret_line}"
             new_body = new_body[:m.start()] + inject + new_body[m.end():]
         return text[:start] + new_body + text[end:], True
 
-    content, c1 = patch_method(content, "newApplication(Ljava/lang/Class;Landroid/content/Context;)Landroid/app/Application;", "p2")
-    content, c2 = patch_method(content, "newApplication(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;)Landroid/app/Application;", "p3")
+    content, c1 = patch_method(content, "newApplication(Ljava/lang/Class;Landroid/content/Context;)Landroid/app/Application;", "p2", update)
+    content, c2 = patch_method(content, "newApplication(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;)Landroid/app/Application;", "p3", update)
     return content, (c1 or c2)
 
 
@@ -950,6 +1029,248 @@ NAME_VALUE_HOOK = ('Landroid/security/kaorios/KaoriosHook;->shouldHideDevStatusF
                    '(Landroid/content/ContentResolver;Ljava/lang/String;I)Ljava/lang/String;')
 NAME_VALUE_LEGACY_BOOL = ('Landroid/security/kaorios/KaoriosHook;->shouldHideDevStatusFromNameValueCache'
                           '(Landroid/content/ContentResolver;Ljava/lang/String;I)Z')
+_NV_WS_OR_META = r'(?:\s|(?:(?:#|\.(?:line|local|end local|restart local)\b)[^\r\n]*))+'
+_NV_ENTRY_WS_OR_META = r'(?:\s|(?:(?:#|\.(?:line|local|end local|restart local|prologue|epilogue)\b)[^\r\n]*))*'
+_NV_LEGACY_HOOK_RE = re.compile(
+    r'(?m)^\s*invoke-static(?:/range)?[ \t]+\{[^}\r\n]*\},[ \t]*'
+    + re.escape(NAME_VALUE_LEGACY_BOOL) + r'[ \t]*(?:#[^\r\n]*)?[ \t\r]*$'
+)
+_NV_LEGACY_NULL_GUARD_RE = re.compile(r'^if-eqz\s+p[12],\s*(:[\w$-]+)(?:\s*#.*)?$')
+_NV_LEGACY_INVOKE_P1_P3_RE = re.compile(
+    r'^invoke-static(?:/range)?\s*\{(?:p1,\s*p2,\s*p3|p1\s*\.\.\s*p3)\},\s*'
+    + re.escape(NAME_VALUE_LEGACY_BOOL) + r'(?:\s*#.*)?$'
+)
+_NV_MOVE_RESULT_RE = re.compile(r'^move-result\s+([vp]\d+)(?:\s*#.*)?$')
+_NV_IF_EQZ_RE = re.compile(r'^if-eqz\s+([vp]\d+),\s*(:[\w$-]+)(?:\s*#.*)?$')
+_NV_IF_NEZ_RE = re.compile(r'^if-nez\s+([vp]\d+),\s*(:[\w$-]+)(?:\s*#.*)?$')
+_NV_GOTO_RE = re.compile(r'^goto(?:/16|/32)?\s+(:[\w$-]+)(?:\s*#.*)?$')
+_NV_LABEL_DEF_RE = re.compile(r'^(:[\w$-]+)(?:\s*#.*)?$')
+_NV_LABEL_TOKEN_RE = re.compile(r':[A-Za-z0-9_$-]+')
+_NV_CONST_STRING_RE = re.compile(r'^const-string(?:/jumbo)?\s+[vp]\d+,\s*"(?:[^"\\]|\\.)*"(?:\s*#.*)?$')
+_NV_CONST_ZERO_RE = re.compile(r'^const/4\s+[vp]\d+,\s*0x0(?:\s*#.*)?$')
+_NV_STRING_EQUALS_RE = re.compile(
+    r'^invoke-virtual(?:/range)?\s*\{[^}]*\},\s*Ljava/lang/String;->equals\(Ljava/lang/Object;\)Z(?:\s*#.*)?$'
+)
+_NV_RETURN_OBJECT_RE = re.compile(r'^return-object\s+[vp]\d+(?:\s*#.*)?$')
+_NV_UNCOND_EXIT_RE = re.compile(r'^(?:return(?:-wide|-object)?\b|throw\b|goto(?:/16|/32)?\b)')
+
+
+def _nv_split_lines_with_spans(text: str) -> list[tuple[int, int, str]]:
+    res: list[tuple[int, int, str]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        nl = text.find('\n', pos)
+        end = n if nl < 0 else nl + 1
+        res.append((pos, end, text[pos:end]))
+        pos = end
+    return res
+
+
+def _nv_is_ignorable_meta(t: str) -> bool:
+    return (
+        not t
+        or t.startswith('#')
+        or t.startswith('.line ')
+        or t.startswith('.local ')
+        or t.startswith('.end local')
+        or t.startswith('.restart local')
+        or t.startswith('.prologue')
+        or t.startswith('.epilogue')
+    )
+
+
+def _nv_next_real_line(lines: list[tuple[int, int, str]], start_idx: int) -> int | None:
+    i = start_idx
+    while i < len(lines):
+        if not _nv_is_ignorable_meta(lines[i][2].strip()):
+            return i
+        i += 1
+    return None
+
+
+def _nv_is_safe_legacy_instr(t: str) -> bool:
+    return bool(
+        _NV_CONST_STRING_RE.match(t)
+        or _NV_CONST_ZERO_RE.match(t)
+        or _NV_STRING_EQUALS_RE.match(t)
+        or _NV_MOVE_RESULT_RE.match(t)
+        or _NV_RETURN_OBJECT_RE.match(t)
+    )
+
+
+def _nv_branch_target(t: str) -> str | None:
+    m = _NV_IF_EQZ_RE.match(t) or _NV_IF_NEZ_RE.match(t)
+    if m:
+        return m.group(2)
+    m = _NV_GOTO_RE.match(t)
+    return m.group(1) if m else None
+
+
+def _strip_legacy_boolean_entry_hook(body: str, entry_offset: int) -> str | None:
+    if body.count('KaoriosHook;') != 1:
+        return None
+    lines = _nv_split_lines_with_spans(body)
+    entry_line_idx = next((idx for idx, sp in enumerate(lines) if sp[0] >= entry_offset), None)
+    if entry_line_idx is None:
+        return None
+    first_real = _nv_next_real_line(lines, entry_line_idx)
+    if first_real is None:
+        return None
+    first_trim = lines[first_real][2].strip()
+
+    guard_m = _NV_LEGACY_NULL_GUARD_RE.match(first_trim)
+    guard_label = guard_m.group(1) if guard_m else None
+    invoke_idx = _nv_next_real_line(lines, first_real + 1) if guard_label is not None else first_real
+    if invoke_idx is None or not _NV_LEGACY_INVOKE_P1_P3_RE.match(lines[invoke_idx][2].strip()):
+        return None
+
+    move_idx = _nv_next_real_line(lines, invoke_idx + 1)
+    if move_idx is None:
+        return None
+    move_m = _NV_MOVE_RESULT_RE.match(lines[move_idx][2].strip())
+    if move_m is None:
+        return None
+    res_reg = move_m.group(1)
+
+    branch_idx = _nv_next_real_line(lines, move_idx + 1)
+    if branch_idx is None:
+        return None
+    branch_trim = lines[branch_idx][2].strip()
+
+    # Case A: inline early return at entry via if-eqz <res_reg>, :stock
+    eqz_m = _NV_IF_EQZ_RE.match(branch_trim)
+    if eqz_m is not None:
+        if eqz_m.group(1) != res_reg:
+            return None
+        stock_label = eqz_m.group(2)
+        if guard_label is not None and guard_label != stock_label:
+            return None
+        if stock_label.startswith(':try_start_') or stock_label.startswith(':try_end_'):
+            return None
+        def_indices = [
+            i for i, sp in enumerate(lines)
+            if (lm := _NV_LABEL_DEF_RE.match(sp[2].strip())) is not None and lm.group(1) == stock_label
+        ]
+        if len(def_indices) != 1 or def_indices[0] <= branch_idx:
+            return None
+        stock_idx = def_indices[0]
+        internal_labels: set[str] = set()
+        for i in range(branch_idx + 1, stock_idx):
+            t = lines[i][2].strip()
+            if _nv_is_ignorable_meta(t):
+                continue
+            lm = _NV_LABEL_DEF_RE.match(t)
+            if lm is None:
+                continue
+            lbl = lm.group(1)
+            if lbl.startswith(':try_start_') or lbl.startswith(':try_end_'):
+                return None
+            internal_labels.add(lbl)
+        allowed_labels = internal_labels | {stock_label}
+        last_real_trim: str | None = None
+        for i in range(branch_idx + 1, stock_idx):
+            t = lines[i][2].strip()
+            if _nv_is_ignorable_meta(t):
+                continue
+            lm = _NV_LABEL_DEF_RE.match(t)
+            if lm is not None:
+                if lm.group(1) not in internal_labels:
+                    return None
+                continue
+            target = _nv_branch_target(t)
+            if target is not None:
+                if target not in allowed_labels:
+                    return None
+                last_real_trim = t
+                continue
+            if not _nv_is_safe_legacy_instr(t):
+                return None
+            last_real_trim = t
+        if last_real_trim is None or not _NV_RETURN_OBJECT_RE.match(last_real_trim):
+            return None
+        outside = body[:lines[entry_line_idx][0]] + body[lines[stock_idx][1]:]
+        outside_labels = set(_NV_LABEL_TOKEN_RE.findall(outside))
+        if any(lbl in outside_labels for lbl in allowed_labels):
+            return None
+        return outside
+
+    # Case B: outlined cold return via if-nez <res_reg>, :hide
+    if guard_label is not None:
+        return None
+    nez_m = _NV_IF_NEZ_RE.match(branch_trim)
+    if nez_m is None or nez_m.group(1) != res_reg:
+        return None
+    hide_label = nez_m.group(2)
+    if hide_label.startswith(':try_start_') or hide_label.startswith(':try_end_'):
+        return None
+    def_indices = [
+        i for i, sp in enumerate(lines)
+        if (lm := _NV_LABEL_DEF_RE.match(sp[2].strip())) is not None and lm.group(1) == hide_label
+    ]
+    if len(def_indices) != 1 or def_indices[0] <= branch_idx:
+        return None
+    hide_idx = def_indices[0]
+
+    prev_real_trim: str | None = None
+    for idx in range(hide_idx - 1, branch_idx, -1):
+        t = lines[idx][2].strip()
+        if not _nv_is_ignorable_meta(t) and not _NV_LABEL_DEF_RE.match(t):
+            prev_real_trim = t
+            break
+    if prev_real_trim is None or not _NV_UNCOND_EXIT_RE.search(prev_real_trim):
+        return None
+
+    tail_end_idx = hide_idx + 1
+    seen_return = False
+    last_tail_real: str | None = None
+    tail_labels: set[str] = set()
+    forward_targets: set[str] = set()
+    while tail_end_idx < len(lines):
+        t = lines[tail_end_idx][2].strip()
+        if _nv_is_ignorable_meta(t):
+            tail_end_idx += 1
+            continue
+        if t == '.end method':
+            break
+        lm = _NV_LABEL_DEF_RE.match(t)
+        if lm is not None:
+            lbl = lm.group(1)
+            if lbl.startswith(':try_start_') or lbl.startswith(':try_end_'):
+                if seen_return and lbl not in forward_targets:
+                    break
+                return None
+            if seen_return and lbl not in forward_targets:
+                break
+            tail_labels.add(lbl)
+            tail_end_idx += 1
+            continue
+        target = _nv_branch_target(t)
+        if target is not None:
+            forward_targets.add(target)
+            last_tail_real = t
+            tail_end_idx += 1
+            continue
+        if not _nv_is_safe_legacy_instr(t):
+            return None
+        if _NV_RETURN_OBJECT_RE.match(t):
+            seen_return = True
+        last_tail_real = t
+        tail_end_idx += 1
+    if not seen_return or last_tail_real is None or not _NV_RETURN_OBJECT_RE.match(last_tail_real):
+        return None
+    if not tail_labels.issuperset(forward_targets):
+        return None
+    remaining = (
+        body[:lines[entry_line_idx][0]]
+        + body[lines[branch_idx][1]:lines[hide_idx][0]]
+        + body[lines[tail_end_idx - 1][1]:]
+    )
+    all_removed = tail_labels | {hide_label}
+    remaining_labels = set(_NV_LABEL_TOKEN_RE.findall(remaining))
+    if any(lbl in remaining_labels for lbl in all_removed):
+        return None
+    return remaining
 
 
 def _name_value_entry(content: str) -> tuple[str, re.Match, int, int]:
@@ -971,6 +1292,10 @@ def _name_value_entry(content: str) -> tuple[str, re.Match, int, int]:
 def patch_name_value_cache(content: str, update: bool = False) -> tuple[str, bool]:
     body, _, _, entry = _name_value_entry(content)
     if 'KaoriosHook;' in body:
+        if _NV_LEGACY_HOOK_RE.search(body):
+            stripped_body = _strip_legacy_boolean_entry_hook(body, entry)
+            if stripped_body is not None and 'KaoriosHook;' not in stripped_body:
+                return patch_name_value_cache(content.replace(body, stripped_body, 1), update=False)
         # Partial or foreign hooks are never removed speculatively, even on update.
         verify_target_content('Settings$NameValueCache.smali', content)
         return content, False
@@ -1602,16 +1927,24 @@ def verify_target_content(filename: str, content: str) -> None:
             raise ValueError("Instrumentation: KaoriosHook initContext hook not found in either newApplication method")
         class_header = body1.splitlines()[0]
         class_context = 'p1' if re.search(r'\bstatic\b', class_header) else 'p2'
-        for body, context_reg in ((body1, class_context), (body2, 'p3')):
+        for body, context_param in ((body1, class_context), (body2, 'p3')):
+            allowed = _instr_allowed_context_regs(body, context_param)
+            if not allowed:
+                raise ValueError(
+                    f"Instrumentation: Context parameter {context_param} was overwritten without an entry snapshot"
+                )
+            reg_alt = "|".join(re.escape(r) for r in sorted(allowed))
             for ret in INSTRUMENTATION_RETURN_RE.finditer(body):
                 preceding = body[:ret.start()]
                 hook = re.search(
-                    rf'(?m)^[ \t]*invoke-static(?:/range)?\s*\{{{context_reg}(?:\s*\.\.\s*{context_reg})?\}},\s*'
+                    rf'(?m)^[ \t]*invoke-static(?:/range)?\s*\{{(?:{reg_alt})(?:\s*\.\.\s*(?:{reg_alt}))?\}},\s*'
                     r'Landroid/security/kaorios/KaoriosHook;->initContext\(Landroid/content/Context;\)V[ \t]*(?:#[^\r\n]*)?[ \t\r]*\s*\Z',
                     preceding
                 )
                 if hook is None:
-                    raise ValueError("Instrumentation: initContext must directly dominate each return with the Context parameter")
+                    raise ValueError(
+                        f"Instrumentation: initContext must directly dominate each return with the preserved Context register ({sorted(allowed)})"
+                    )
     elif filename == "ApplicationPackageManager.smali":
         pat = re.search(r'(\.method[^\r\n]*?hasSystemFeature\(Ljava/lang/String;I\)Z.*?^[ \t]*\.end method[ \t\r]*)', content, flags=re.DOTALL | re.MULTILINE)
         if pat is None:
@@ -1673,20 +2006,20 @@ def verify_target_content(filename: str, content: str) -> None:
                     raise ValueError(f"ApplicationPackageManager: {name} invalid invoke-static/range arity")
     elif filename == 'Settings$NameValueCache.smali':
         body, _, _, entry = _name_value_entry(content)
-        if re.search(
-            r'(?m)^\s*invoke-static(?:/range)?[ \t]+\{[^}\r\n]*\},[ \t]*'
-            + re.escape(NAME_VALUE_LEGACY_BOOL) + r'[ \t]*(?:#[^\r\n]*)?[ \t\r]*$',
-            body,
-        ):
+        if _NV_LEGACY_HOOK_RE.search(body):
             raise ValueError(
                 'NameValueCache: legacy boolean hook ABI; restore Settings$NameValueCache '
                 'from the matching stock ROM before applying the current String hook; '
                 '--update preserves this input'
             )
         sequence = re.match(
-            r'\s*invoke-static/range \{p1 \.\. p3\}, ' + re.escape(NAME_VALUE_HOOK) +
-            r'\s+move-result-object v0\s+if-eqz v0, (?P<label>:[\w$]+)'
-            r'\s+return-object v0\s+(?P=label)[ \t\r]*(?:\r?\n|$)', body[entry:])
+            _NV_ENTRY_WS_OR_META + r'invoke-static/range \{p1 \.\. p3\}, ' + re.escape(NAME_VALUE_HOOK)
+            + _NV_WS_OR_META + r'move-result-object v0'
+            + _NV_WS_OR_META + r'if-eqz v0, (?P<label>:[\w$]+)'
+            + _NV_WS_OR_META + r'return-object v0'
+            + _NV_WS_OR_META + r'(?P=label)[ \t\r]*(?:\r?\n|$)',
+            body[entry:],
+        )
         if sequence is None or body.count('KaoriosHook;') != 1:
             raise ValueError('NameValueCache: invalid entry hook or incomplete hook coverage')
         label = sequence['label']

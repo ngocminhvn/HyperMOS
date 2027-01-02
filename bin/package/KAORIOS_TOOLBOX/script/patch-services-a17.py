@@ -203,26 +203,9 @@ PKG_STATES_HOOK = (
     "Landroid/security/kaorios/KaoriosHook;->"
     "maybeFilterPackageStateMapForCallingUid(Landroid/util/ArrayMap;)Landroid/util/ArrayMap;"
 )
-FAKEGAPPS_SIG_SUFFIX = (
-    "(Lcom/android/server/pm/pkg/PackageStateInternal;JI)Landroid/content/pm/PackageInfo;"
-)
-FAKEGAPPS_ORIG_NAME = "generatePackageInfo$kaoriosOrig"
-FAKEGAPPS_HOOK = (
-    "Landroid/security/kaorios/KaoriosHook;->"
-    "spoofFakeGAppsPackageInfo(Landroid/content/pm/PackageInfo;J)Landroid/content/pm/PackageInfo;"
-)
-FAKEGAPPS_ORIG_CALL = f"Lcom/android/server/pm/ComputerEngine;->{FAKEGAPPS_ORIG_NAME}{FAKEGAPPS_SIG_SUFFIX}"
 
 GET_PACKAGE_STATES_RE = re.compile(
     r"(?m)^\.method[^\r\n]*[ \t]getPackageStates\(\)Landroid/util/ArrayMap;[ \t]*(?:\r?\n|$)"
-)
-FAKEGAPPS_METHOD_RE = re.compile(
-    r"(?m)^(?P<header>\.method[ \t]+(?P<mods>[^\r\n]*?)[ \t]*generatePackageInfo"
-    + re.escape(FAKEGAPPS_SIG_SUFFIX) + r"[ \t]*)(?:\r?\n|$)"
-)
-FAKEGAPPS_ORIG_METHOD_RE = re.compile(
-    r"(?m)^\.method[ \t]+[^\r\n]*[ \t]"
-    + re.escape(FAKEGAPPS_ORIG_NAME + FAKEGAPPS_SIG_SUFFIX) + r"[ \t]*(?:\r?\n|$)"
 )
 
 
@@ -401,67 +384,6 @@ def _verify_package_states(text: str) -> None:
         raise ValueError("ComputerEngine.getPackageStates: incomplete maybeFilterPackageStateMapForCallingUid hook coverage")
 
 
-def _patch_fake_gapps(text: str) -> tuple[str, bool]:
-    matches = list(FAKEGAPPS_METHOD_RE.finditer(text))
-    if not matches:
-        return text, False
-    if len(matches) != 1:
-        raise ValueError(f"ambiguous ComputerEngine.generatePackageInfo: found {len(matches)} definitions")
-    m = matches[0]
-    end = METHOD_END_RE.search(text, m.end())
-    if end is None:
-        raise ValueError("unterminated ComputerEngine.generatePackageInfo")
-    mods = [item for item in m.group("mods").split() if item]
-    if any(bad in mods for bad in ("abstract", "native", "static")):
-        raise ValueError(f"unsupported ComputerEngine.generatePackageInfo modifiers: {mods}")
-    if FAKEGAPPS_ORIG_METHOD_RE.search(text):
-        _verify_fake_gapps(text)
-        return text, False
-    start = m.start()
-    full_end = end.end()
-    newline = "\r\n" if "\r\n" in text[start:full_end] else "\n"
-    header = m.group("header")
-    orig_header = f".method private {FAKEGAPPS_ORIG_NAME}{FAKEGAPPS_SIG_SUFFIX}{newline}"
-    orig_method = orig_header + text[m.end():full_end]
-    wrapper = newline.join((
-        header,
-        "    .locals 1",
-        f"    invoke-direct/range {{p0 .. p4}}, {FAKEGAPPS_ORIG_CALL}",
-        "    move-result-object v0",
-        "    if-eqz v0, :cond_0",
-        f"    invoke-static {{v0, p2, p3}}, {FAKEGAPPS_HOOK}",
-        "    move-result-object v0",
-        "    :cond_0",
-        "    return-object v0",
-        ".end method",
-    )) + newline
-    patched = text[:start] + wrapper + newline + orig_method + text[full_end:]
-    _verify_fake_gapps(patched)
-    return patched, True
-
-
-def _verify_fake_gapps(text: str) -> None:
-    if not FAKEGAPPS_METHOD_RE.search(text):
-        return
-    w_matches = list(FAKEGAPPS_METHOD_RE.finditer(text))
-    if len(w_matches) != 1:
-        raise ValueError("target ComputerEngine.generatePackageInfo not found")
-    w_end = METHOD_END_RE.search(text, w_matches[0].end())
-    if w_end is None:
-        raise ValueError("unterminated ComputerEngine.generatePackageInfo")
-    wrapper_body = text[w_matches[0].start():w_end.end()]
-    if FAKEGAPPS_ORIG_CALL not in wrapper_body or FAKEGAPPS_HOOK not in wrapper_body:
-        raise ValueError("FakeGApps wrapper missing expected orig/hook call")
-    if ".locals 1" not in wrapper_body and ".registers 6" not in wrapper_body:
-        raise ValueError("FakeGApps wrapper missing .locals 1 or .registers 6")
-    orig_matches = list(FAKEGAPPS_ORIG_METHOD_RE.finditer(text))
-    if len(orig_matches) != 1:
-        raise ValueError(f"target ComputerEngine.{FAKEGAPPS_ORIG_NAME} not found")
-    orig_end = METHOD_END_RE.search(text, orig_matches[0].end())
-    if orig_end is None:
-        raise ValueError(f"unterminated ComputerEngine.{FAKEGAPPS_ORIG_NAME}")
-
-
 def _installer_patcher(text):
     if not re.search(r"(?m)^\.method[^\n]*\b(?:getInstallerPackageName|getInstallSourceInfo)\(", text):
         return None
@@ -480,8 +402,6 @@ def verify(text: str) -> None:
     installer = _installer_patcher(text)
     if installer is not None:
         installer.verify(text)
-    if FAKEGAPPS_METHOD_RE.search(text):
-        _verify_fake_gapps(text)
 
 
 def patch(text: str, update: bool = False) -> tuple[str, bool]:
@@ -492,9 +412,6 @@ def patch(text: str, update: bool = False) -> tuple[str, bool]:
     if installer is not None:
         patched, installer_changed = installer.patch(patched)
         changed = changed or installer_changed
-    if FAKEGAPPS_METHOD_RE.search(patched):
-        patched, fg_changed = _patch_fake_gapps(patched)
-        changed = changed or fg_changed
     verify(patched)
     return patched, changed
 

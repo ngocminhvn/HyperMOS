@@ -32,14 +32,16 @@ STATE_HOOK_LINE_RE = re.compile(
     + re.escape(STATE_HOOK)
     + r"[ \t]*(?:#[^\r\n]*)?[ \t]*(?=\r?$)"
 )
-_SEP = r"[ \t]*(?:#[^\r\n]*)?[ \t]*\r?\n(?:[ \t]*(?:\.line\b[^\r\n]*|#[^\r\n]*)?[ \t]*\r?\n)*"
+_INS_GAP = r"(?:\r?\n[ \t]*(?:\.(?:line|local|end local|restart local)\b[^\r\n]*|#[^\r\n]*)?)*\r?\n"
+_TRAILING_META = r"(?:\r?\n[ \t]*(?:\.(?:line|local|end local|restart local)\b[^\r\n]*|#[^\r\n]*)?)*"
+_WS_OR_META = r"(?:\s|(?:(?:#|\.(?:line|local|end local|restart local)\b)[^\r\n]*))+"
 LEGACY_HOOK_RETURN_RE = re.compile(
-    r"(?m)^(?P<indent>[ \t]*)(?P<binder>invoke-static\s*\{\},\s*Landroid/os/Binder;->getCallingUid\(\)I)" + _SEP
-    + r"[ \t]*move-result\s+(?P<uidReg>[vp]\d+)" + _SEP
-    + r"(?:[ \t]*move-wide/16\s+(?P<wideDst>[vp]\d+),\s*(?P<wideSrc>[vp]\d+)" + _SEP + r")?"
+    r"(?m)^(?P<indent>[ \t]*)(?P<binder>invoke-static\s*\{\},\s*Landroid/os/Binder;->getCallingUid\(\)I)[ \t]*(?:#[^\r\n]*)?" + _INS_GAP
+    + r"[ \t]*move-result\s+(?P<uidReg>[vp]\d+)[ \t]*(?:#[^\r\n]*)?"
+    + r"(?:" + _INS_GAP + r"[ \t]*move-wide(?:/16|/from16)?\s+(?P<wideDst>[vp]\d+),\s*(?P<wideSrc>[vp]\d+)[ \t]*(?:#[^\r\n]*)?)?" + _INS_GAP
     + r"[ \t]*(?P<hook>invoke-static/range\s*\{(?P<rStart>[vp]\d+)\s*\.\.\s*(?P<rEnd>[vp]\d+)\},\s*"
-    + re.escape(STATE_HOOK) + r")" + _SEP
-    + r"[ \t]*move-result-wide\s+(?P<resReg>[vp]\d+)" + _SEP
+    + re.escape(STATE_HOOK) + r")[ \t]*(?:#[^\r\n]*)?" + _INS_GAP
+    + r"[ \t]*move-result-wide\s+(?P<resReg>[vp]\d+)[ \t]*(?:#[^\r\n]*)?" + _INS_GAP
     + r"[ \t]*return-wide\s+(?P<retReg>[vp]\d+)[ \t]*(?:#[^\r\n]*)?[ \t]*(?=\r?$)"
 )
 
@@ -203,12 +205,12 @@ def verify(text: str) -> None:
             reg = re.escape(reg_name)
             preceding = body[:ret.start()]
             site_re = re.compile(
-                r"(?m)^[ \t]*(?P<binder>invoke-static\s*\{\},\s*Landroid/os/Binder;->getCallingUid\(\)I)" + _SEP
-                + r"[ \t]*move-result\s+[vp]\d+" + _SEP
-                + r"(?:[ \t]*move-wide/16\s+[vp]\d+,\s*[vp]\d+" + _SEP + r")?"
+                r"(?m)^[ \t]*(?P<binder>invoke-static\s*\{\},\s*Landroid/os/Binder;->getCallingUid\(\)I)[ \t]*(?:#[^\r\n]*)?" + _INS_GAP
+                + r"[ \t]*move-result\s+[vp]\d+[ \t]*(?:#[^\r\n]*)?"
+                + r"(?:" + _INS_GAP + r"[ \t]*move-wide(?:/16|/from16)?\s+[vp]\d+,\s*[vp]\d+[ \t]*(?:#[^\r\n]*)?)?" + _INS_GAP
                 + r"[ \t]*(?P<hook>invoke-static/range\s*\{v\d+\s*\.\.\s*v\d+\},\s*"
-                + re.escape(STATE_HOOK) + r")" + _SEP
-                + rf"[ \t]*move-result-wide\s+{reg}[ \t]*(?:#[^\r\n]*)?(?:\r?\n[ \t]*(?:\.line\b[^\r\n]*|#[^\r\n]*)?)*\s*\Z"
+                + re.escape(STATE_HOOK) + r")[ \t]*(?:#[^\r\n]*)?" + _INS_GAP
+                + rf"[ \t]*move-result-wide\s+{reg}[ \t]*(?:#[^\r\n]*)?" + _TRAILING_META + r"\Z"
             )
             site = site_re.search(preceding)
             if site is None:
@@ -235,12 +237,12 @@ def verify(text: str) -> None:
         hide_seq = re.search(
             r"invoke-static/range\s*\{(v\d+)\s*\.\.\s*\1\},\s*"
             + re.escape(HIDE_HOOK)
-            + r"\s+move-result\s+\1"
-            + r"\s+if-eqz\s+\1,\s*(:[A-Za-z0-9_$]+)"
-            + r"\s+invoke-static\s*\{\},\s*(?:Ljava/util/Collections;|Landroid/content/pm/ParceledListSlice;)->emptyList\(\)[^\r\n]+"
-            + r"\s+move-result-object\s+\1"
-            + r"\s+return-object\s+\1"
-            + r"\s+\2\b",
+            + _WS_OR_META + r"move-result\s+\1"
+            + _WS_OR_META + r"if-eqz\s+\1,\s*(:[A-Za-z0-9_$]+)"
+            + _WS_OR_META + r"invoke-static\s*\{\},\s*(?:Ljava/util/Collections;|Landroid/content/pm/ParceledListSlice;)->emptyList\(\)[^\r\n]+"
+            + _WS_OR_META + r"move-result-object\s+\1"
+            + _WS_OR_META + r"return-object\s+\1"
+            + _WS_OR_META + r"\2\b",
             body,
         )
         if hide_seq is None:

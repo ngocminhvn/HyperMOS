@@ -58,22 +58,67 @@ def verify(text: str) -> None:
         raise ValueError("hook must immediately precede Looper.loop() in SystemServer.run()V")
 
 
+HOOK_TARGET = "Landroid/security/kaorios/KaoriosHook;->initSystemServer()V"
+HOOK_LINE_WITH_NL_RE = re.compile(
+    r"(?m)^[ \t]*" + re.escape(HOOK_CALL) + r"[ \t]*(?:#[^\r\n]*)?[ \t]*(?:\r?\n|$)"
+)
+TRY_START_LABEL_RE = re.compile(r"^:try_start_[A-Za-z0-9_$.-]*$")
+TRY_END_LABEL_RE = re.compile(r"^:try_end_[A-Za-z0-9_$.-]*$")
+
+
+def _strip_data(line: str) -> str:
+    return re.sub(r'#.*$', '', re.sub(r'"(?:[^"\\]|\\.)*"', '""', line))
+
+
+def _relocate_legacy_hook(text: str, start: int, end: int, body: str) -> str | None:
+    hook_line_matches = list(EXECUTABLE_HOOK_RE.finditer(body))
+    stripped_body_count = len(
+        EXECUTABLE_HOOK_RE.findall("\n".join(_strip_data(ln) for ln in body.splitlines()))
+    )
+    if not hook_line_matches or len(hook_line_matches) != stripped_body_count:
+        return None
+    outside_stripped = "\n".join(_strip_data(ln) for ln in (text[:start] + text[end:]).splitlines())
+    if HOOK_TARGET in outside_stripped:
+        return None
+    stripped_body = HOOK_LINE_WITH_NL_RE.sub("", body)
+    if HOOK_TARGET in stripped_body:
+        return None
+    pending_try_start = None
+    for raw_line in stripped_body.splitlines():
+        t = raw_line.strip()
+        if not t or t.startswith("#") or t.startswith("."):
+            continue
+        if TRY_START_LABEL_RE.match(t):
+            pending_try_start = t
+            continue
+        if TRY_END_LABEL_RE.match(t):
+            if pending_try_start is not None:
+                return None
+            continue
+        if t.startswith(":"):
+            continue
+        pending_try_start = None
+    return text[:start] + stripped_body + text[end:]
+
+
 def patch(text: str, update: bool = False) -> str:
     """Inject KaoriosHook.initSystemServer()V right before Looper.loop() in SystemServer.run()V."""
+    nl = "\r\n" if "\r\n" in text else "\n"
     start, end = _method_span(text)
     body = text[start:end]
 
-    if EXECUTABLE_HOOK_RE.search(body):
+    if HOOK_TARGET in body:
         try:
             verify(text)
             return text
         except ValueError:
-            if not update:
-                raise
-        hook_re = re.compile(r'(?m)^[ \t]*' + re.escape(HOOK_CALL) + r'[ \t]*(?:\r?\n|$)+')
-        body = hook_re.sub('', body)
+            relocated = _relocate_legacy_hook(text, start, end, body)
+            if relocated is None:
+                verify(text)
+                return text
+            return patch(relocated, update=False)
 
-    anchor_matches = list(re.finditer(r"(?m)^(?P<indent>[ \t]*)" + re.escape(ANCHOR_CALL) + r"[ \t]*(?:\r?\n|$)", body))
+    anchor_matches = list(re.finditer(r"(?m)^(?P<indent>[ \t]*)" + re.escape(ANCHOR_CALL) + r"[ \t]*(?:#[^\r\n]*)?[ \t\r]*(?:\r?\n|$)", body))
     if len(anchor_matches) == 0:
         raise ValueError("anchor 'invoke-static {}, Landroid/os/Looper;->loop()V' not found in SystemServer.run()V")
     if len(anchor_matches) > 1:
@@ -83,7 +128,7 @@ def patch(text: str, update: bool = False) -> str:
     indent = match.group("indent")
     anchor_pos = match.start()
 
-    injection = f"{indent}{HOOK_CALL}\n\n"
+    injection = f"{indent}{HOOK_CALL}{nl}{nl}"
     new_body = body[:anchor_pos] + injection + body[anchor_pos:]
     new_text = text[:start] + new_body + text[end:]
 
